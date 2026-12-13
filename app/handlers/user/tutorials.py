@@ -1,0 +1,244 @@
+"""Tutorials list/details and the tutorial channel. Entry point: MenuCB(action='tutorials').
+
+Owner: feature E.
+
+Text tutorials are rendered in place. Media tutorials (photo / video / document / animation) replace
+the menu message with the media + caption and a red "back to tutorials" button; going back replaces
+that media message with the list again.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import html
+import logging
+import re
+
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.context import App
+from app.db.models import Category, Tutorial
+from app.filters import IsPrivate
+from app.keyboards import support as kb
+from app.keyboards.common import MenuCB
+from app.services.settings import K
+from app.texts import support as texts
+from app.ui.screen import remember_screen, render
+from app.utils.text import esc
+
+logger = logging.getLogger(__name__)
+
+router = Router(name="user.tutorials")
+router.message.filter(IsPrivate())
+router.callback_query.filter(IsPrivate())
+
+TEXT_LIMIT = 4096
+CAPTION_LIMIT = 1024
+USERNAME_RE = re.compile(r"^@?([A-Za-z][A-Za-z0-9_]{4,31})$")
+LINK_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/(\+[\w-]{5,}|joinchat/[\w-]{5,}|[A-Za-z][A-Za-z0-9_]{4,31})/?$",
+    re.IGNORECASE,
+)
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def normalize_channel(value: str) -> str | None:
+    """'@v2hype_teach' / 'https://t.me/v2hype_teach' -> '@v2hype_teach'; invite links -> 'https://t.me/+…';
+    None if the value is not a Telegram channel address."""
+    value = (value or "").strip()
+    if value.startswith("@") and USERNAME_RE.match(value):
+        return "@" + USERNAME_RE.match(value).group(1)  # type: ignore[union-attr]
+    match = LINK_RE.match(value)
+    if match is None:
+        return None
+    target = match.group(1)
+    if target.startswith("+") or target.lower().startswith("joinchat/"):
+        return f"https://t.me/{target}"
+    return "@" + target
+
+
+def channel_link(value: str | None) -> tuple[str | None, str | None]:
+    """(display name or None, url) for the stored tutorial channel."""
+    if not value:
+        return None, None
+    normalized = normalize_channel(str(value))
+    if normalized is None:
+        return None, None
+    if normalized.startswith("@"):
+        return normalized, f"https://t.me/{normalized[1:]}"
+    return None, normalized
+
+
+def visible_length(text: str) -> int:
+    return len(html.unescape(_TAG_RE.sub("", text or "")))
+
+
+def plain(text: str) -> str:
+    return esc(html.unescape(_TAG_RE.sub("", text or "")))
+
+
+async def tutorials_screen(
+    app: App, session: AsyncSession, *, category_id: int | None = None
+) -> tuple[str, InlineKeyboardMarkup]:
+    display, url = channel_link(await app.settings.get(K.TUTORIAL_CHANNEL))
+    if category_id is not None:
+        cat = await session.get(Category, category_id)
+        if cat is None or cat.kind != "tutorial" or not cat.is_active:
+            category_id = None
+        else:
+            items = (
+                await session.execute(
+                    select(Tutorial)
+                    .where(Tutorial.is_active.is_(True), Tutorial.category_id == category_id)
+                    .order_by(Tutorial.sort_order, Tutorial.id)
+                )
+            ).scalars().all()
+            text = texts.TUTORIALS_CAT_HEADER.format(title=esc(cat.title))
+            return text, kb.tutorials(items, url, in_category=True)
+
+    all_items = (
+        await session.execute(
+            select(Tutorial).where(Tutorial.is_active.is_(True)).order_by(Tutorial.sort_order, Tutorial.id)
+        )
+    ).scalars().all()
+    active_cats = (
+        await session.execute(
+            select(Category)
+            .where(Category.kind == "tutorial", Category.is_active.is_(True))
+            .order_by(Category.sort_order, Category.id)
+        )
+    ).scalars().all()
+    active_cat_ids = {t.category_id for t in all_items if t.category_id is not None}
+    cats_with_items = [c for c in active_cats if c.id in active_cat_ids]
+    shown_cat_ids = {c.id for c in cats_with_items}
+    root_items = [t for t in all_items if t.category_id not in shown_cat_ids]
+
+    if not all_items and not url:
+        return texts.TUTORIALS_EMPTY, kb.tutorials([], None)
+    text = texts.TUTORIALS if all_items else texts.TUTORIALS_CHANNEL_ONLY
+    if url:
+        text += (
+            texts.TUTORIALS_CHANNEL_LINE.format(channel=esc(display)) if display else texts.TUTORIALS_CHANNEL_LINK_LINE
+        )
+    return text, kb.tutorials(root_items, url, categories=cats_with_items)
+
+
+def tutorial_text(tutorial: Tutorial, limit: int) -> str:
+    """Title + the admin's formatted text (HTML generated by Telegram from the admin's entities)."""
+    title = esc(tutorial.title)
+    body = (tutorial.text or "").strip()
+    if not body:
+        return texts.TUTORIAL_TITLE_ONLY.format(title=title)
+    full = texts.TUTORIAL_VIEW.format(title=title, text=body)
+    if visible_length(full) <= limit:
+        return full
+    if visible_length(body) <= limit:
+        return body
+    return plain(body)[: limit - 1] + "…"
+
+
+MEDIA_SENDERS = ("video", "document", "animation")
+
+
+async def show_tutorial(call: CallbackQuery, app: App, bot: Bot, tutorial: Tutorial, markup: InlineKeyboardMarkup) -> None:
+    """Show a tutorial as the current screen (used by the user view and the admin preview)."""
+    if not tutorial.media_type or not tutorial.file_id:
+        text = tutorial_text(tutorial, TEXT_LIMIT)
+        try:
+            await render(call, app, text, markup)
+        except TelegramBadRequest as exc:  # e.g. formatting Telegram does not accept from a bot
+            logger.warning("Tutorial %s could not be rendered as HTML: %s", tutorial.id, exc)
+            await render(call, app, plain(text), markup)
+        return
+
+    caption = tutorial_text(tutorial, CAPTION_LIMIT)
+    if tutorial.media_type == "photo":
+        try:
+            await render(call, app, caption, markup, photo=tutorial.file_id)
+            return
+        except TelegramBadRequest as exc:
+            logger.warning("Tutorial %s photo could not be sent: %s", tutorial.id, exc)
+            await render(call, app, tutorial_text(tutorial, TEXT_LIMIT), markup)
+            return
+
+    # video / document / animation: delete the menu message and send the media as the new screen.
+    with contextlib.suppress(TelegramBadRequest):
+        await call.answer()
+    chat_id = call.message.chat.id if call.message else call.from_user.id
+    if isinstance(call.message, Message):
+        with contextlib.suppress(TelegramBadRequest):
+            await call.message.delete()
+    senders = {"video": bot.send_video, "document": bot.send_document, "animation": bot.send_animation}
+    send = senders.get(tutorial.media_type, bot.send_document)
+    try:
+        sent = await send(chat_id, tutorial.file_id, caption=caption, reply_markup=markup)
+    except TelegramBadRequest as exc:
+        logger.warning("Tutorial %s media could not be sent: %s", tutorial.id, exc)
+        sent = await bot.send_message(chat_id, plain(tutorial_text(tutorial, TEXT_LIMIT)), reply_markup=markup)
+    await remember_screen(app, chat_id, sent.message_id)
+
+
+async def show_list(event, app: App, session: AsyncSession) -> None:
+    text, markup = await tutorials_screen(app, session)
+    await render(event, app, text, markup)
+
+
+@router.callback_query(MenuCB.filter(F.action == "tutorials"))
+@router.callback_query(kb.UCB.filter(F.action == "list"))
+async def tutorials_list(call: CallbackQuery, app: App, session: AsyncSession, state: FSMContext) -> None:
+    await state.clear()
+    await show_list(call, app, session)
+
+
+@router.callback_query(kb.UCB.filter(F.action == "cat"))
+async def tutorials_category(
+    call: CallbackQuery, callback_data: kb.UCB, app: App, session: AsyncSession, state: FSMContext
+) -> None:
+    await state.clear()
+    text, markup = await tutorials_screen(app, session, category_id=callback_data.id)
+    await render(call, app, text, markup)
+
+
+@router.callback_query(kb.UCB.filter(F.action == "view"))
+async def tutorial_view(
+    call: CallbackQuery, callback_data: kb.UCB, bot: Bot, app: App, session: AsyncSession, state: FSMContext
+) -> None:
+    await state.clear()
+    tutorial = await session.get(Tutorial, callback_data.id)
+    if tutorial is None or not tutorial.is_active:
+        await call.answer(texts.TUTORIAL_GONE, show_alert=True)
+        text, markup = await tutorials_screen(app, session)
+        await render(call, app, text, markup)
+        return
+    markup = await _tutorial_markup(app, bot, tutorial)
+    await show_tutorial(call, app, bot, tutorial, markup)
+
+
+async def _tutorial_markup(app: App, bot: Bot, tutorial: Tutorial) -> InlineKeyboardMarkup:
+    """The tutorial's own glass buttons (deep links / URLs), followed by the back button."""
+    from app.ui import glass_buttons as gb
+    from app.ui.buttons import Kb
+
+    buttons = list(tutorial.buttons or [])
+    if not buttons:
+        return kb.tutorial_back(tutorial.category_id)
+    username = await gb.bot_username(app, bot)
+    builder = Kb()
+    for b in buttons:
+        helper = gb.COLORS[gb.color_of(b)][1]
+        url = gb.button_url(username, b)
+        if url is not None:
+            builder.row(helper(b["label"], url=url, icon_custom_emoji_id=b.get("icon") or None))
+        else:
+            builder.row(helper(b["label"], "gb:noop", icon_custom_emoji_id=b.get("icon") or None))
+    back = kb.UCB(action="cat", id=tutorial.category_id) if tutorial.category_id else kb.UCB(action="list")
+    builder.back(back, texts.BTN_BACK_TO_TUTORIALS)
+    return builder.markup()
+
+
+__all__ = ["channel_link", "normalize_channel", "router", "show_tutorial", "tutorials_screen"]

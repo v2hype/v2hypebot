@@ -1,0 +1,30 @@
+{% from "partials/flags.html" import flag %}
+{% from "partials/logos.html" import kind_icon %}
+{% set loc = p.specs.get('country') or p.specs.get('location') or p.specs.get('datacenter') %}
+<a href="/product/{{ p.id }}" class="card-hover panel neon-edge rounded-3xl p-6 flex flex-col text-center items-center" data-reveal data-tilt>
+  {% if loc %}
+  <div class="flag-xl mb-3">{{ flag(loc, "h-14 w-auto") }}</div>
+  <span class="inline-flex items-center gap-1.5 text-xs text-muted glass rounded-full px-3 py-1 mb-3">{{ loc }}</span>
+  {% else %}
+  <div class="h-14 w-14 grid place-items-center rounded-2xl glass text-[color:var(--a)] icon-tile mb-3">{{ kind_icon(p.kind, "h-7 w-7") }}</div>
+  {% endif %}
+  <span class="inline-flex items-center text-[11px] font-bold hairline rounded-full px-2.5 py-0.5 mb-2 text-muted">{{ p.kind|type_label }}</span>
+  <div class="font-bold text-lg leading-tight mb-2">{{ p.title }}</div>
+  <p class="text-muted text-sm mb-4 line-clamp-2">{{ p.description or (p|blurb) }}</p>
+  <div class="flex flex-wrap gap-2 justify-center text-xs text-muted mb-5">
+    {% if p.kind == 'vpn' %}
+      {% if p.data_gb %}<span class="glass rounded-lg px-2.5 py-1">{{ p.data_gb|gb }}</span>{% endif %}
+      {% if p.days %}<span class="glass rounded-lg px-2.5 py-1">{{ p.days|days }}</span>{% endif %}
+      {% if p.user_limit %}<span class="glass rounded-lg px-2.5 py-1">{{ t('concurrent') }}: {{ p.user_limit|fa }}</span>{% endif %}
+    {% elif p.kind == 'vps' %}
+      {% if p.specs.get('cpu') %}<span class="glass rounded-lg px-2.5 py-1">CPU {{ p.specs.get('cpu')|fa }}</span>{% endif %}
+      {% if p.specs.get('ram') %}<span class="glass rounded-lg px-2.5 py-1">RAM {{ p.specs.get('ram')|fa }}</span>{% endif %}
+      {% if p.specs.get('disk') %}<span class="glass rounded-lg px-2.5 py-1">{{ p.specs.get('disk')|fa }}</span>{% endif %}
+      {% if p.days %}<span class="glass rounded-lg px-2.5 py-1">{{ p.days|days }}</span>{% endif %}
+    {% elif p.days %}<span class="glass rounded-lg px-2.5 py-1">{{ p.days|days }}</span>{% endif %}
+  </div>
+  <div class="mt-auto w-full flex items-center justify-between gap-3 pt-4" style="border-top:1px solid var(--line)">
+    <span class="font-black text-lg gold">{{ p.price|toman }}</span>
+    <span class="text-sm rounded-xl px-5 py-2 btn-grad">{{ t('buy') }}</span>
+  </div>
+</a>

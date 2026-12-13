@@ -1,0 +1,13 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+data/
+backups/
+*.sql.gz
+
+# Redis dump produced by a local test instance
+dump.rdb
+*.rdb

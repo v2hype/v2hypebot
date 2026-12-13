@@ -1,0 +1,4156 @@
+#!/usr/bin/env bash
+# V2hypeVpn - V2hypeVpn server control panel.
+#
+# Interactive, numeric, hierarchical menu for the Docker deployment of V2hypeVpn: status,
+# backup & restore (the app's own backup format, shared with the bot's admin panel), a complete and
+# safe update, live logs, settings (.env) and uninstall. Without arguments the menu opens; for
+# automation use a subcommand (see `V2hypeVpn help`).
+#
+# Environment:
+#   VIPBOT_DIR              project directory (default: the checkout this script lives in,
+#                           otherwise /opt/V2hypeVpn)
+#   NO_COLOR                set to disable colors
+#   VIPBOT_BIN_DIR          directory of the `V2hypeVpn` symlink (default /usr/local/bin)
+#   VIPBOT_BACKUP_KEEP_DIR  where Uninstall moves kept backups (default /root/v2hypevpn-backups)
+#   VIPBOT_WAIT_TIMEOUT     seconds to wait for the containers after an update (default 120)
+#   VIPBOT_ALLOW_UNLICENSED=1  do not ask for the seller signing key during updates
+#   VIPBOT_SKIP_AGENT=1     do not install the updater agent (systemd/cron) used by the bot's admin panel
+# Test-only:
+#   VIPBOT_ALLOW_NONROOT=1  skip the root check
+#   VIPBOT_ZONEINFO_DIR     time zone database used to validate TIMEZONE
+#   VIPBOT_WAIT_INTERVAL    seconds between container checks (default 3)
+
+if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+  echo "V2hypeVpn needs bash 4 or newer." >&2
+  exit 1
+fi
+
+set -Eeuo pipefail
+export LC_ALL=C
+# Files checked out by `git pull` must stay readable for the container user (uid 1000).
+umask 022
+
+readonly EXIT_EOF=3    # stdin closed inside an action: leave the CLI quietly
+readonly EXIT_QUIT=4   # leave the CLI after an action (uninstall)
+readonly EXIT_REEXEC=5 # restart the CLI from its (updated) script
+readonly DEFAULT_TG_API="https://api.telegram.org"
+readonly TOKEN_RE='^[0-9]{5,}:[A-Za-z0-9_-]{30,}$'
+readonly IMAGE_NAME="v2hypevpn:latest"
+readonly SERVICES="postgres redis migrate bot worker"
+readonly CONTAINER_BACKUP_DIR="/app/backups"
+readonly APP_UID=1000
+readonly -a BACKUP_TOOL=(python -m app.tools.backup)
+
+INTERACTIVE=0
+ASSUME_YES=0
+# Set by `V2hypeVpn uninstall --keep-data` / `--delete-data`: whether the database and the
+# backups survive the uninstall. Empty means the question is asked.
+KEEP_DATA=""
+PULL_BASE=""   # non-empty (set by `update --pull-base`) forces `docker compose build --pull`
+CHOICE=""
+LAST_BACKUP=""
+LAST_BACKUP_NAME=""
+IMPORTED=""
+BACKUPS=()
+HTTP_CODE=""
+HTTP_BODY=""
+TG_USERNAME=""
+TG_ERROR=""
+
+# ----------------------------------------------------------------------------- output
+
+if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-dumb} != dumb ]]; then
+  C_RESET=$'\e[0m' C_BOLD=$'\e[1m' C_RED=$'\e[31m' C_GREEN=$'\e[32m'
+  C_YELLOW=$'\e[33m' C_CYAN=$'\e[36m' C_DIM=$'\e[2m' C_MAGENTA=$'\e[35m' C_BLUE=$'\e[34m'
+  C_WHITE=$'\e[97m'
+  # Menu numbers and the banner use bright 256-color shades.
+  C_NUM=$'\e[1;38;5;45m' C_EXIT=$'\e[1;38;5;203m' C_TITLE=$'\e[1;38;5;213m'
+  BANNER_COLORS=($'\e[38;5;51m' $'\e[38;5;45m' $'\e[38;5;39m' $'\e[38;5;63m' $'\e[38;5;99m' $'\e[38;5;135m')
+  # Animations (banner, spinners) only on a real terminal; VIPBOT_NO_ANIMATION=1 turns them off.
+  ANIMATE=$([[ -t 0 && -z ${VIPBOT_NO_ANIMATION:-} ]] && echo 1 || echo "")
+else
+  C_RESET="" C_BOLD="" C_RED="" C_GREEN="" C_YELLOW="" C_CYAN="" C_DIM="" C_MAGENTA="" C_BLUE="" C_WHITE=""
+  C_NUM="" C_EXIT="" C_TITLE=""
+  BANNER_COLORS=()
+  ANIMATE=""
+fi
+
+info() { printf '%s\n' "$*"; }
+ok() { printf '%s%s[OK]%s %s\n' "$C_BOLD" "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '%s%s[!]%s %s%s%s\n' "$C_BOLD" "$C_YELLOW" "$C_RESET" "$C_YELLOW" "$*" "$C_RESET" >&2; }
+err() { printf '%s%s[ERROR]%s %s%s%s\n' "$C_BOLD" "$C_RED" "$C_RESET" "$C_RED" "$*" "$C_RESET" >&2; }
+die() {
+  err "$*"
+  exit 1
+}
+section() { printf '\n%s== %s ==%s\n' "$C_BOLD$C_CYAN" "$1" "$C_RESET"; }
+kv() { printf '  %-13s %s\n' "$1:" "$2"; }
+indent() { sed 's/^/  /'; }
+
+on_error() {
+  err "Unexpected error (exit code $1) at line $2: $3"
+}
+trap 'on_error $? $LINENO "$BASH_COMMAND"' ERR
+
+# ----------------------------------------------------------------------------- input
+
+# read_line VAR PROMPT - read one line from stdin. On end of input, leave quietly.
+read_line() {
+  local __line
+  printf '%s' "$2"
+  if ! IFS= read -r __line; then
+    printf '\n'
+    if ((BASH_SUBSHELL > 0)); then
+      exit "$EXIT_EOF"
+    fi
+    exit 0
+  fi
+  __line=${__line%$'\r'}
+  # Echo piped input so that logs of non-interactive runs stay readable.
+  if [[ ! -t 0 ]]; then
+    printf '%s\n' "$__line"
+  fi
+  printf -v "$1" '%s' "$__line"
+}
+
+# trim_var VAR - remove leading/trailing whitespace from the variable in place.
+trim_var() {
+  local __v=${!1}
+  __v=${__v#"${__v%%[![:space:]]*}"}
+  __v=${__v%"${__v##*[![:space:]]}"}
+  printf -v "$1" '%s' "$__v"
+}
+
+# menu_item "N) Text" - one colored menu line (the number in color; "0)" in red).
+menu_item() {
+  local item=$1 num text color
+  if [[ $item =~ ^([0-9]+)\)[[:space:]](.*)$ ]]; then
+    num=${BASH_REMATCH[1]} text=${BASH_REMATCH[2]}
+    color=$C_NUM
+    [[ $num == 0 ]] && color=$C_EXIT
+    printf ' %s%s)%s %s%s%s\n' "$color" "$num" "$C_RESET" "$C_WHITE" "$text" "$C_RESET"
+    if [[ -n $ANIMATE ]]; then
+      sleep 0.02
+    fi
+  else
+    printf ' %s\n' "$item"
+  fi
+}
+
+# prompt_text - the colored "Select an option: " prompt.
+prompt_text() { printf '%s%s>%s Select an option: ' "$C_BOLD" "$C_MAGENTA" "$C_RESET"; }
+
+# menu TITLE ITEM... - print a numbered menu and read the choice into CHOICE.
+menu() {
+  local title=$1 item
+  shift
+  printf '\n%s%s%s\n' "$C_TITLE" "$title" "$C_RESET"
+  for item in "$@"; do
+    menu_item "$item"
+  done
+  read_line CHOICE "$(prompt_text)"
+  CHOICE=${CHOICE//[[:space:]]/}
+}
+
+# spin MESSAGE COMMAND... - run a command with an animated spinner (plain output without a terminal).
+# The command's output is shown only when it fails.
+spin() {
+  local message=$1 log pid rc=0 i=0
+  shift
+  if [[ -z $ANIMATE ]]; then
+    info "$message ..."
+    "$@" || rc=$?
+    return "$rc"
+  fi
+  local -a frames=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
+  log=$(mktemp)
+  "$@" >"$log" 2>&1 &
+  pid=$!
+  printf '\e[?25l'
+  while kill -0 "$pid" 2>/dev/null; do
+    printf '\r %s%s%s %s' "$C_CYAN" "${frames[i % ${#frames[@]}]}" "$C_RESET" "$message"
+    i=$((i + 1))
+    sleep 0.1
+  done
+  wait "$pid" || rc=$?
+  printf '\r\e[K\e[?25h'
+  if ((rc == 0)); then
+    printf ' %s✔%s %s\n' "$C_GREEN" "$C_RESET" "$message"
+  else
+    printf ' %s✖%s %s\n' "$C_RED" "$C_RESET" "$message"
+    cat -- "$log" >&2
+  fi
+  rm -f -- "$log"
+  return "$rc"
+}
+
+# banner - the colored logo, drawn line by line once when the menu opens on a terminal.
+banner() {
+  local -a lines=(
+    '  ╔═╗┌─┐┌─┐┌─┐┌┬┐  ╦  ╦┬┌─┐  ╔╗ ┌─┐┌┬┐'
+    '  ╚═╗├─┘├┤ ├┤  ││  ╚╗╔╝│├─┘  ╠╩╗│ │ │ '
+    '  ╚═╝┴  └─┘└─┘─┴┘   ╚╝ ┴┴    ╚═╝└─┘ ┴ '
+  )
+  local i
+  if [[ -z $ANIMATE ]]; then
+    return 0
+  fi
+  printf '\n'
+  for i in "${!lines[@]}"; do
+    printf '%s%s%s\n' "${BANNER_COLORS[i % ${#BANNER_COLORS[@]}]}" "${lines[i]}" "$C_RESET"
+    sleep 0.05
+  done
+}
+
+# confirm QUESTION [YES_LABEL] [NO_LABEL] - numeric yes/no question (1 = yes, 0 = no).
+confirm() {
+  local question=$1 yes=${2:-Yes} no=${3:-No} answer
+  if [[ $ASSUME_YES == 1 ]]; then
+    return 0
+  fi
+  while true; do
+    printf '%s%s%s\n' "$C_BOLD" "$question" "$C_RESET"
+    menu_item "1) $yes"
+    menu_item "0) $no"
+    read_line answer "$(prompt_text)"
+    case ${answer//[[:space:]]/} in
+      1) return 0 ;;
+      0) return 1 ;;
+      *) warn "Invalid option" ;;
+    esac
+  done
+}
+
+# read_number VAR PROMPT MIN MAX - read an integer in [MIN, MAX]; fails on empty/invalid input.
+read_number() {
+  local __var=$1 __n
+  read_line __n "$2"
+  __n=${__n//[[:space:]]/}
+  if [[ -z $__n ]]; then
+    info "Cancelled. Nothing was changed."
+    return 1
+  fi
+  if [[ ! $__n =~ ^[0-9]{1,6}$ ]] || ((10#$__n < $3 || 10#$__n > $4)); then
+    warn "Invalid number: enter a value from $3 to $4."
+    return 1
+  fi
+  printf -v "$__var" '%s' "$((10#$__n))"
+}
+
+pause() {
+  # shellcheck disable=SC2034  # the answer is not needed
+  local dummy
+  if [[ $INTERACTIVE == 1 ]]; then
+    read_line dummy "Press Enter to continue..."
+  fi
+}
+
+# ----------------------------------------------------------------------------- project
+
+resolve_project_dir() {
+  local self dir candidate
+  if [[ -n ${VIPBOT_DIR:-} ]]; then
+    if [[ -d $VIPBOT_DIR ]]; then
+      (cd -- "$VIPBOT_DIR" && pwd -P)
+    else
+      printf '%s\n' "${VIPBOT_DIR%/}"
+    fi
+    return 0
+  fi
+  self=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null) || self=""
+  if [[ -n $self ]]; then
+    dir=$(dirname -- "$self")
+    for candidate in "$dir" "$(dirname -- "$dir")"; do
+      if [[ -f $candidate/docker-compose.yml ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+    done
+  fi
+  printf '%s\n' /opt/V2hypeVpn
+}
+
+DIR=$(resolve_project_dir)
+ENV_FILE="$DIR/.env"
+BACKUP_DIR="$DIR/backups"
+BIN_DIR=${VIPBOT_BIN_DIR:-/usr/local/bin}
+KEEP_DIR=${VIPBOT_BACKUP_KEEP_DIR:-/root/v2hypevpn-backups}
+
+# docker-compose.override.yml (local customizations) is honoured like a plain `docker compose` would.
+compose() {
+  local files=(-f "$DIR/docker-compose.yml")
+  [[ -f $DIR/docker-compose.license.yml ]] && files+=(-f "$DIR/docker-compose.license.yml")
+  [[ -f $DIR/docker-compose.override.yml ]] && files+=(-f "$DIR/docker-compose.override.yml")
+  docker compose --project-directory "$DIR" "${files[@]}" "$@"
+}
+# git_auth_header - "http.extraheader=AUTHORIZATION: basic <b64>" from GITHUB_TOKEN in .env, or empty.
+# Lets the seller update from a PRIVATE GitHub repository. The token is passed per-command (-c), so it is
+# never written into .git/config.
+git_auth_header() {
+  local token
+  token=$(env_get GITHUB_TOKEN 2>/dev/null) || token=""
+  [[ -n $token ]] || return 1
+  printf 'http.extraheader=AUTHORIZATION: basic %s' "$(printf 'x-access-token:%s' "$token" | base64 | tr -d '\n')"
+}
+
+g() {
+  local header
+  if header=$(git_auth_header); then
+    git -c safe.directory="$DIR" -c "$header" -C "$DIR" "$@"
+  else
+    git -c safe.directory="$DIR" -C "$DIR" "$@"
+  fi
+}
+
+bot_version() {
+  local line version="" re="^__version__[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"']"
+  if [[ -r $DIR/app/__init__.py ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line =~ $re ]]; then
+        version=${BASH_REMATCH[1]}
+        break
+      fi
+    done <"$DIR/app/__init__.py"
+  fi
+  printf '%s\n' "${version:-unknown}"
+}
+
+git_commit() {
+  local commit
+  commit=$(g rev-parse --short HEAD 2>/dev/null) || commit=""
+  printf '%s\n' "${commit:-unknown}"
+}
+
+preflight() {
+  if [[ $EUID -ne 0 && ${VIPBOT_ALLOW_NONROOT:-0} != 1 ]]; then
+    die "Please run V2hypeVpn as root, for example: sudo V2hypeVpn"
+  fi
+  if [[ ! -f $DIR/docker-compose.yml ]]; then
+    die "V2hypeVpn was not found in $DIR. Set VIPBOT_DIR to the installation directory or install it with install.sh."
+  fi
+}
+
+require_docker() {
+  if ! command -v docker >/dev/null 2>&1; then
+    die "Docker is not installed. Run the V2hypeVpn installer (install.sh) first."
+  fi
+}
+
+require_env_file() {
+  if [[ ! -f $ENV_FILE ]]; then
+    die "$ENV_FILE does not exist. Run the V2hypeVpn installer (install.sh) first."
+  fi
+}
+
+show_containers() {
+  local out
+  if out=$(compose ps -a --format 'table {{.Service}}\t{{.State}}\t{{.Status}}' 2>&1); then
+    if [[ -n $out ]]; then
+      printf '%s\n' "$out" | indent
+    else
+      info "  No containers. Start them with: V2hypeVpn restart"
+    fi
+  else
+    warn "Could not list the containers: ${out%%$'\n'*}"
+  fi
+}
+
+show_failure_logs() {
+  warn "Last log lines of the migrations, the bot and the worker:"
+  compose logs --no-color --tail=40 migrate bot worker 2>&1 | indent || true
+}
+
+install_cli_link() {
+  chmod +x -- "$DIR/scripts/V2hypeVpn" 2>/dev/null || true
+  if [[ -f $DIR/scripts/V2hypeVpn ]] && mkdir -p -- "$BIN_DIR" 2>/dev/null; then
+    ln -sfn -- "$DIR/scripts/V2hypeVpn" "$BIN_DIR/V2hypeVpn" 2>/dev/null || warn "Could not update $BIN_DIR/V2hypeVpn."
+    # The command used to be called `vipbot`; keep it as an alias.
+    ln -sfn -- "$DIR/scripts/V2hypeVpn" "$BIN_DIR/v2hypevpn" 2>/dev/null || true
+    ln -sfn -- "$DIR/scripts/V2hypeVpn" "$BIN_DIR/vipbot" 2>/dev/null || true
+    rm -f -- "$BIN_DIR/kara" 2>/dev/null || true
+  fi
+  agent_setup >/dev/null 2>&1 || true
+}
+
+# ----------------------------------------------------------------------------- install mode / build
+
+# git: installed from GitHub (the seller); package: installed from the seller's license server.
+install_mode() {
+  local mode=""
+  if [[ -r $DIR/.install-mode ]]; then
+    mode=$(<"$DIR/.install-mode")
+  fi
+  mode=${mode//[[:space:]]/}
+  if [[ -z $mode ]]; then
+    mode=git
+  fi
+  printf '%s
+' "$mode"
+}
+
+# switch_to_license_updates - a bot first installed from the (now private) GitHub can keep updating from
+# the seller's license server. If LICENSE_SERVER and LICENSE_CODE are set in .env, switch this install to
+# package mode (drop .git, write .install-mode) so updates come from the license server. 0 on success.
+switch_to_license_updates() {
+  local server code
+  server=$(env_get LICENSE_SERVER 2>/dev/null) || server=""
+  code=$(env_get LICENSE_CODE 2>/dev/null) || code=""
+  [[ -n $server && -n $code ]] || return 1
+  info "The source repository is not reachable; switching to license-based updates from $server ..."
+  rm -rf -- "$DIR/.git"
+  printf 'package\n' >"$DIR/.install-mode"
+  return 0
+}
+
+current_build() {
+  local build=""
+  if [[ $(install_mode) == package && -r $DIR/BUILD ]]; then
+    build=$(<"$DIR/BUILD")
+    build=${build//[[:space:]]/}
+  fi
+  if [[ -z $build ]]; then
+    build=$(git_commit)
+  fi
+  printf '%s
+' "${build:-unknown}"
+}
+
+readonly -a KEEP_PATHS=(.env .env.bak backups control .previous docker-compose.override.yml docker-compose.license.yml)
+
+keep_path() {
+  local name=$1 keep
+  for keep in "${KEEP_PATHS[@]}"; do
+    if [[ $name == "$keep" || $name == .env.tmp.* ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# replace_code SRC DST - DST gets the code of SRC; settings, backups and local files are kept.
+replace_code() {
+  local src=$1 dst=$2 path
+  shopt -s dotglob nullglob
+  for path in "$dst"/*; do
+    keep_path "$(basename -- "$path")" || rm -rf -- "$path"
+  done
+  for path in "$src"/*; do
+    keep_path "$(basename -- "$path")" || cp -a -- "$path" "$dst/"
+  done
+  shopt -u dotglob nullglob
+}
+
+PKG_LATEST=""
+PKG_NOTES=""
+
+# license_servers - the license server addresses to try, newest first: LICENSE_SERVER from .env, then the
+# ones the bot learned (it writes control/servers.json when the seller moves the server).
+license_servers() {
+  local server
+  server=$(env_get LICENSE_SERVER 2>/dev/null) || server=""
+  [[ -n $server ]] && printf '%s\n' "${server%/}"
+  if [[ -r $DIR/control/servers.json ]]; then
+    grep -oE 'https?://[^"]+' "$DIR/control/servers.json" 2>/dev/null | sed 's:/*$::'
+  fi
+}
+
+# package_post PATH [OUTFILE] - POST {"code": LICENSE_CODE} to the seller's license server. Tries every
+# known address and stops at the first that answers, so updates keep working after the server moves.
+package_post() {
+  local path=$1 out=${2:-} code server seen=" "
+  code=$(env_get LICENSE_CODE)
+  if [[ -z $(license_servers) || -z $code ]]; then
+    HTTP_CODE=000
+    HTTP_BODY='{"message":"LICENSE_SERVER or LICENSE_CODE is missing in .env"}'
+    return 0
+  fi
+  HTTP_CODE=000
+  HTTP_BODY=""
+  while IFS= read -r server; do
+    [[ -n $server ]] || continue
+    case $seen in *" $server "*) continue ;; esac
+    seen+="$server "
+    if [[ -n $out ]]; then
+      HTTP_CODE=$(curl -sS --connect-timeout 15 --max-time 600 -o "$out" -w '%{http_code}' \
+        -H 'Content-Type: application/json' --data "{\"code\":\"$code\"}" "${server}$path" 2>/dev/null) || HTTP_CODE=000
+      HTTP_BODY=""
+      if [[ $HTTP_CODE != 200 && -f $out ]]; then
+        HTTP_BODY=$(head -c 4000 "$out")
+      fi
+    else
+      # http_request signature is URL CONFIG_EXTRA [curl args...]; the "" is the (empty) config block.
+      http_request "${server}$path" "" --max-time 30 -H 'Content-Type: application/json' --data "{\"code\":\"$code\"}"
+    fi
+    [[ $HTTP_CODE == 200 ]] && return 0
+  done < <(license_servers)
+  return 0
+}
+
+# package_check - sets PKG_LATEST (build on the license server); 1 with a message when it fails.
+package_check() {
+  PKG_LATEST=""
+  PKG_NOTES=""
+  package_post /api/v1/version
+  if [[ $HTTP_CODE != 200 ]]; then
+    err "The license server did not answer: $(json_string message "$HTTP_BODY") (HTTP $HTTP_CODE)"
+    return 1
+  fi
+  PKG_LATEST=$(json_string build "$HTTP_BODY")
+  PKG_NOTES=$(json_string notes "$HTTP_BODY")
+  [[ -n $PKG_LATEST ]]
+}
+
+package_update() {
+  local current tmp backup="" migrations_changed=0
+  require_docker
+  current=$(current_build)
+  info "Installed version: v$(bot_version) (build $current)"
+  info "Checking for updates on the license server ..."
+  package_check || return 1
+  if [[ $PKG_LATEST == "$current" ]]; then
+    ok "Already up to date (build $current)."
+    if [[ $ASSUME_YES == 1 ]]; then
+      return 0
+    fi
+    menu "Nothing new to install." "1) Rebuild anyway" "0) Back"
+    if [[ $CHOICE == 1 ]] && deploy_stack; then
+      ok "Rebuilt and restarted."
+    fi
+    return 0
+  fi
+  info "New build available: $PKG_LATEST"
+  if ! confirm "Install the update now?" "Update now" "Cancel"; then
+    info "Update cancelled. Nothing was changed."
+    return 0
+  fi
+  info "Creating a pre-update backup ..."
+  if tool_create; then
+    backup=$LAST_BACKUP_NAME
+  elif ! confirm "The backup failed. Continue the update without a backup?" "Yes, continue" "Cancel"; then
+    info "Update cancelled. Nothing was changed."
+    return 0
+  fi
+  info "Downloading the new version ..."
+  tmp=$(mktemp -d)
+  package_post /api/v1/package "$tmp/package.tar.gz"
+  if [[ $HTTP_CODE != 200 ]] || ! tar -xzf "$tmp/package.tar.gz" -C "$tmp" 2>/dev/null ||
+    [[ ! -f $tmp/V2hypeVpn/docker-compose.yml ]]; then
+    rm -rf -- "$tmp"
+    err "The download failed: $(json_string message "$HTTP_BODY") (HTTP $HTTP_CODE)"
+    return 1
+  fi
+  rm -rf -- "$DIR/.previous"
+  mkdir -p -- "$DIR/.previous"
+  replace_code "$DIR" "$DIR/.previous"
+  replace_code "$tmp/V2hypeVpn" "$DIR"
+  rm -rf -- "$tmp"
+  if ! diff -rq "$DIR/.previous/migrations" "$DIR/migrations" >/dev/null 2>&1; then
+    migrations_changed=1
+  fi
+  ok "Code updated: $current -> $(current_build)"
+  if ! deploy_stack; then
+    err "The update failed."
+    if [[ $ASSUME_YES == 1 ]] || confirm "Roll back to the previous version ($current)?" \
+      "Roll back to the previous version" "Keep the new version"; then
+      info "Rolling back to build $current ..."
+      replace_code "$DIR/.previous" "$DIR"
+      compose build || warn "The rebuild of the previous version failed."
+      compose up -d --remove-orphans || warn "Starting the previous version failed."
+      if [[ $migrations_changed == 1 && -n $backup ]]; then
+        warn "The update changed the database; if the bot misbehaves: V2hypeVpn restore $backup --yes"
+      fi
+      ok "Rolled back to build $(current_build)."
+    fi
+    return 1
+  fi
+  docker image prune -f >/dev/null 2>&1 || true
+  install_cli_link
+  show_containers
+  ok "V2hypeVpn updated: build $current -> $(current_build)"
+  if [[ $INTERACTIVE == 1 ]]; then
+    exit "$EXIT_REEXEC"
+  fi
+}
+
+# ----------------------------------------------------------------------------- updater agent
+#
+# The bot's admin panel (in-bot updater, troubleshooting) writes control/request.json
+# ({"id", "action": check|update|restart, "target": worker|all});
+# systemd (a path unit) or cron runs `V2hypeVpn agent`, which answers in control/status.json.
+
+CONTROL_DIR="$DIR/control"
+readonly AGENT_UNIT=v2hypevpn-agent
+
+json_escape() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\r'/}
+  s=${s//$'\t'/ }
+  printf '%s' "$s" | tr -d '\000-\010\013\014\016-\037'
+}
+
+agent_write() {
+  local tmp="$CONTROL_DIR/.status.tmp"
+  mkdir -p -- "$CONTROL_DIR"
+  printf '%s\n' "$1" >"$tmp"
+  chown "$APP_UID:$APP_UID" -- "$tmp" 2>/dev/null || true
+  chmod 640 -- "$tmp" 2>/dev/null || true
+  mv -f -- "$tmp" "$CONTROL_DIR/status.json"
+}
+
+# agent_status ID ACTION STATE [CURRENT] [LATEST] [CHANGES] [MESSAGE]
+agent_status() {
+  agent_write "$(printf '{"id":"%s","action":"%s","state":"%s","mode":"%s","current":"%s","latest":"%s","changes":"%s","message":"%s","at":"%s"}' \
+    "$1" "$2" "$3" "$(install_mode)" "$(json_escape "${4:-}")" "$(json_escape "${5:-}")" "$(json_escape "${6:-}")" \
+    "$(json_escape "${7:-}")" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")"
+}
+
+agent_check() {
+  local id=$1 current latest="" changes="" upstream branch out
+  agent_status "$id" check running
+  current=$(current_build)
+  if [[ $(install_mode) == package ]]; then
+    if ! out=$(package_check 2>&1); then
+      agent_status "$id" check failed "$current" "" "" "$out"
+      return 0
+    fi
+    package_check >/dev/null 2>&1 || true
+    latest=$PKG_LATEST
+    changes=$PKG_NOTES
+  else
+    if ! out=$(g fetch --quiet --prune origin 2>&1 </dev/null); then
+      if switch_to_license_updates >/dev/null 2>&1; then
+        if ! out=$(package_check 2>&1); then
+          agent_status "$id" check failed "$current" "" "" "$out"
+          return 0
+        fi
+        agent_status "$id" check done "$current" "$PKG_LATEST" "$PKG_NOTES"
+        return 0
+      fi
+      agent_status "$id" check failed "$current" "" "" "git fetch failed (private repo: set GITHUB_TOKEN in .env; customers re-run the install command): $out"
+      return 0
+    fi
+    branch=$(g rev-parse --abbrev-ref HEAD 2>/dev/null) || branch=""
+    upstream=$(g rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || upstream="origin/$branch"
+    latest=$(g rev-parse --short "$upstream" 2>/dev/null) || latest=""
+    changes=$(g log --format='%h %s' --no-decorate "HEAD..$upstream" 2>/dev/null | head -n 20) || changes=""
+  fi
+  agent_status "$id" check done "$current" "$latest" "$changes"
+}
+
+agent_update() {
+  local id=$1 log="$CONTROL_DIR/update.log" rc=0 before after changes=""
+  before=$(current_build)
+  agent_status "$id" update running "$before"
+  (
+    ASSUME_YES=1
+    INTERACTIVE=0
+    action_update
+  ) >"$log" 2>&1 </dev/null || rc=$?
+  chown "$APP_UID:$APP_UID" -- "$log" 2>/dev/null || true
+  after=$(current_build)
+  # the commit subjects that landed in this update, so the bot can show "what changed"
+  if [[ $(install_mode) != package && -n $before && -n $after && $before != "$after" ]]; then
+    changes=$(g log --format='%h %s' --no-decorate "$before..$after" 2>/dev/null | head -n 20) || changes=""
+  fi
+  if ((rc == 0)); then
+    agent_status "$id" update done "$after" "$after" "$changes" "$(tail -n 8 "$log" | sed 's/\x1b\[[0-9;]*m//g')"
+  else
+    agent_status "$id" update failed "$after" "" "" "$(tail -n 15 "$log" | sed 's/\x1b\[[0-9;]*m//g')"
+  fi
+}
+
+# agent_restart ID TARGET - restart containers for the bot's smart troubleshooting (target: worker | all).
+agent_restart() {
+  local id=$1 target=$2 out
+  agent_status "$id" restart running
+  if [[ $target == all ]]; then
+    out=$(compose up -d 2>&1 && compose restart postgres redis worker 2>&1) || {
+      agent_status "$id" restart failed "" "" "" "$(printf '%s' "$out" | tail -n 8)"
+      return 0
+    }
+  else
+    out=$(compose up -d --force-recreate --no-deps worker 2>&1) || {
+      agent_status "$id" restart failed "" "" "" "$(printf '%s' "$out" | tail -n 8)"
+      return 0
+    }
+  fi
+  agent_status "$id" restart done "" "" "" "$target"
+}
+
+action_agent() {
+  local request="$CONTROL_DIR/request.json" body id action
+  # Heartbeat: refresh the marker the bot's panel reads, so a once-installed agent always shows as
+  # installed (and a lost agent.json self-heals on the next timer run).
+  mkdir -p -- "$CONTROL_DIR" 2>/dev/null || true
+  printf '{"installed":true,"at":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$CONTROL_DIR/agent.json" 2>/dev/null || true
+  chown "$APP_UID:$APP_UID" -- "$CONTROL_DIR/agent.json" 2>/dev/null || true
+  agent_managed  # process any hosted-bot jobs on every run
+  if [[ ! -f $request ]]; then
+    return 0
+  fi
+  body=$(head -c 2000 "$request" 2>/dev/null) || body=""
+  rm -f -- "$request"
+  id=$(json_string id "$body")
+  action=$(json_string action "$body")
+  if [[ ! $id =~ ^[A-Za-z0-9_-]{1,40}$ ]]; then
+    return 0
+  fi
+  case $action in
+    check) agent_check "$id" ;;
+    update) agent_update "$id" ;;
+    restart)
+      local target
+      target=$(json_string target "$body")
+      [[ $target == all ]] || target=worker
+      agent_restart "$id" "$target"
+      ;;
+    web)
+      local webcmd webarg webtoken
+      webcmd=$(json_string webcmd "$body")
+      webarg=$(json_string webarg "$body")
+      webtoken=$(json_string webtoken "$body")
+      agent_web "$id" "$webcmd" "$webarg" "$webtoken"
+      ;;
+  esac
+}
+
+# agent_web ID CMD ARG -- run a `V2hypeVpn web` command requested from the bot admin panel.
+# Only a safe allowlist of subcommands is accepted, and ARG is validated per command.
+agent_web() {
+  local id=$1 cmd=$2 arg=$3 token=${4:-} out rc
+  agent_status "$id" web running
+  case $cmd in
+    cert) out=$(web_cert 2>&1) ;;
+    up | down | restart | status) out=$(action_web "$cmd" 2>&1) ;;
+    domain)
+      [[ $arg =~ ^[A-Za-z0-9.-]{3,253}$ ]] || { agent_status "$id" web failed "" "" "" "bad domain"; return 0; }
+      out=$(web_set_domain "$arg" 2>&1 && web_up 2>&1) ;;
+    cf)
+      [[ $arg =~ ^[A-Za-z0-9.-]{3,253}$ ]] || { agent_status "$id" web failed "" "" "" "bad domain"; return 0; }
+      [[ -n $token ]] || { agent_status "$id" web failed "" "" "" "no cloudflare token"; return 0; }
+      out=$(web_set_cf "$arg" "$token" 2>&1 && web_up 2>&1) ;;
+    port)
+      [[ $arg =~ ^[0-9]{2,5}$ ]] || { agent_status "$id" web failed "" "" "" "bad port"; return 0; }
+      out=$(web_set_port "$arg" 2>&1 && web_up 2>&1) ;;
+    tunnel)
+      [[ -n $arg ]] || { agent_status "$id" web failed "" "" "" "no token"; return 0; }
+      out=$(web_set_tunnel "$arg" 2>&1 && web_up 2>&1) ;;
+    dns)
+      # arg is "domain port"; token is the Cloudflare API token.
+      local dns_domain dns_port
+      dns_domain=${arg%% *}; dns_port=${arg##* }
+      [[ $dns_domain == "$dns_port" ]] && dns_port=2083
+      [[ $dns_domain =~ ^[A-Za-z0-9.-]{3,253}$ ]] || { agent_status "$id" web failed "" "" "" "bad domain"; return 0; }
+      [[ -n $token ]] || { agent_status "$id" web failed "" "" "" "no cloudflare token"; return 0; }
+      out=$(web_set_dns "$dns_domain" "$token" "$dns_port" 2>&1 && web_up 2>&1) ;;
+    *) agent_status "$id" web failed "" "" "" "unknown web command"; return 0 ;;
+  esac
+  rc=$?
+  # The result the admin needs is whether the certificate is in place, not whether a container
+  # started, so every web command reports the certificate state alongside the address.
+  local summary domain mode
+  mode=$(env_get WEB_TLS_MODE none)
+  domain=$(env_get SITE_DOMAIN "")
+  summary="$(web_url)"
+  if [[ $mode == tls && -n $domain ]]; then
+    summary="$summary
+$(web_cert_report "$domain")"
+  elif [[ $mode == tunnel ]]; then
+    summary="$summary
+cert=tunnel"
+  fi
+  if [[ $rc -ne 0 ]]; then
+    agent_status "$id" web failed "" "" "" "$(printf '%s\n%s' "$summary" "$(printf '%s' "$out" | tail -n 8)")"
+  else
+    agent_status "$id" web done "" "" "" "$summary"
+  fi
+}
+
+# ----------------------------------------------------------------------------- managed hosting
+#
+# The seller's bot can host customers' bots. It writes jobs to control/managed/jobs/<id>.json; this
+# agent runs each as a separate, isolated compose stack under $DIR/managed/<slug>/ (its own token,
+# admin id, database and Redis — full isolation), and reports back in control/managed/{results,status}.
+
+MANAGED_CTL="$CONTROL_DIR/managed"
+MANAGED_ROOT="$DIR/managed"
+
+json_number() { # json_number FIELD TEXT
+  local re="\"$1\"[[:space:]]*:[[:space:]]*(-?[0-9]+)"
+  [[ $2 =~ $re ]] && printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+json_bool() { # json_bool FIELD TEXT -> 1 | 0
+  local re="\"$1\"[[:space:]]*:[[:space:]]*(true|false)"
+  [[ $2 =~ $re && ${BASH_REMATCH[1]} == true ]] && printf '1\n' || printf '0\n'
+}
+
+managed_result() { # id json
+  mkdir -p -- "$MANAGED_CTL/results"
+  local tmp="$MANAGED_CTL/results/.$1.tmp"
+  printf '%s\n' "$2" >"$tmp"
+  chown "$APP_UID:$APP_UID" -- "$tmp" 2>/dev/null || true
+  mv -f -- "$tmp" "$MANAGED_CTL/results/$1.json"
+}
+
+managed_write_status() { # slug state [error] [logs]
+  mkdir -p -- "$MANAGED_CTL/status"
+  local tmp="$MANAGED_CTL/status/.$1.tmp"
+  printf '{"state":"%s","error":"%s","logs":"%s","at":"%s"}\n' \
+    "$2" "$(json_escape "${3:-}")" "$(json_escape "${4:-}")" "$(date +%s)" >"$tmp"
+  chown "$APP_UID:$APP_UID" -- "$tmp" 2>/dev/null || true
+  mv -f -- "$tmp" "$MANAGED_CTL/status/$1.json"
+}
+
+managed_compose() { # slug args...
+  local slug=$1; shift
+  docker compose -p "mb_$slug" --project-directory "$MANAGED_ROOT/$slug" \
+    -f "$MANAGED_ROOT/$slug/docker-compose.yml" "$@"
+}
+
+# managed_provision slug token admin_id image secret pgpw redispw license site
+managed_provision() {
+  local slug=$1 token=$2 admin=$3 image=${4:-} secret=$5 pgpw=$6 redispw=$7 license=${8:-} site=${9:-0}
+  local dir="$MANAGED_ROOT/$slug" tz; tz=$(env_get TIMEZONE Asia/Tehran)
+  [[ -n $image ]] || image="v2hypevpn:latest"
+  # The license server runs in the seller's own bot container and is published on the host at
+  # LICENSE_SERVER_PORT. A hosted tenant is a separate compose project, so it reaches the seller's
+  # license server through the Docker host gateway (host.docker.internal, mapped below). Without this,
+  # a tenant's license code (especially a not-yet-bound one) can never be verified and the bot keeps
+  # asking for a license.
+  local lport lsrv
+  lport=$(env_get LICENSE_SERVER_PORT 8787); lport=${lport:-8787}
+  lsrv="http://host.docker.internal:$lport"
+  mkdir -p -- "$dir"
+  umask 077
+  cat >"$dir/.env" <<EOF
+BOT_TOKEN=$token
+ADMIN_IDS=$admin
+SECRET_KEY=$secret
+POSTGRES_HOST=postgres
+POSTGRES_PORT=5432
+POSTGRES_DB=kara
+POSTGRES_USER=kara
+POSTGRES_PASSWORD=$pgpw
+REDIS_HOST=redis
+REDIS_PORT=6379
+REDIS_PASSWORD=$redispw
+LICENSE_CODE=$license
+LICENSE_SERVER=$lsrv
+MANAGED=1
+TIMEZONE=$tz
+EOF
+  cat >"$dir/docker-compose.yml" <<EOF
+name: mb_$slug
+x-app: &app
+  image: $image
+  env_file: .env
+  environment:
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: "5432"
+    REDIS_HOST: redis
+    REDIS_PORT: "6379"
+    TZ: \${TIMEZONE:-Asia/Tehran}
+  extra_hosts:
+    - "host.docker.internal:host-gateway"   # reach the seller's published license server from this tenant
+  restart: unless-stopped
+  logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: kara
+      POSTGRES_USER: kara
+      POSTGRES_PASSWORD: \${POSTGRES_PASSWORD}
+    volumes: [ pgdata:/var/lib/postgresql/data ]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vipbot -d vipbot"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["sh","-c","exec redis-server --appendonly yes --requirepass \"\$\${REDIS_PASSWORD}\""]
+    environment:
+      REDIS_PASSWORD: \${REDIS_PASSWORD}
+    volumes: [ redisdata:/data ]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"\$\${REDIS_PASSWORD}\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  migrate:
+    <<: *app
+    command: ["alembic","upgrade","head"]
+    restart: "no"
+    depends_on: { postgres: { condition: service_healthy } }
+  bot:
+    <<: *app
+    command: ["python","-m","app.main"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+  worker:
+    <<: *app
+    command: ["python","-m","app.worker"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+volumes:
+  pgdata:
+  redisdata:
+EOF
+  umask 022
+  chown -R "$APP_UID:$APP_UID" -- "$dir" 2>/dev/null || true
+  managed_compose "$slug" up -d 2>&1
+}
+
+managed_remove() { # slug
+  local slug=$1
+  managed_site_off "$slug" 2>/dev/null || true   # drop its website + proxy route first
+  if [[ -f $MANAGED_ROOT/$slug/docker-compose.yml ]]; then
+    managed_compose "$slug" down -v --remove-orphans >/dev/null 2>&1 || true
+  fi
+  rm -rf -- "${MANAGED_ROOT:?}/$slug"
+}
+
+# ============================================================ managed-tenant websites
+#
+# Each hosted bot can run its own V2hype Vpn website on its own domain. They cannot each own port
+# 443 on this one server, so a single shared reverse proxy (mb_proxy / Caddy) owns :80 and :443 and
+# routes each tenant's domain, by Host header, to that tenant's own web container. Caddy obtains a
+# separate Let's Encrypt certificate per domain automatically. A tenant only has to point its
+# domain's A record at this server.
+#
+# Layout under $MANAGED_ROOT/proxy:
+#   sites/<slug>.domain   one line: the domain this tenant serves on (slug <-> domain mapping)
+#   Caddyfile             generated from every sites/*.domain; one site block per tenant
+#   docker-compose.yml    the shared Caddy (project mb_proxy), publishing 80/443, on net mb_proxy
+
+MANAGED_PROXY_DIR="$MANAGED_ROOT/proxy"
+MANAGED_PROXY_NET="mb_proxy"
+
+managed_proxy_compose() { # args...
+  docker compose -p mb_proxy --project-directory "$MANAGED_PROXY_DIR" \
+    -f "$MANAGED_PROXY_DIR/docker-compose.yml" "$@"
+}
+
+# The alias a tenant's web container answers to on the shared proxy network.
+managed_web_alias() { printf 'web-%s' "$1"; }
+
+# Ensure the shared proxy network exists (tenant web containers and Caddy both join it).
+managed_proxy_net() {
+  docker network inspect "$MANAGED_PROXY_NET" >/dev/null 2>&1 || \
+    docker network create "$MANAGED_PROXY_NET" >/dev/null 2>&1 || true
+}
+
+# managed_proxy_render -- write the shared Caddyfile from every tenant mapping: a global block, then
+# one site block per tenant domain, each routed to that tenant's own web container. No Docker here,
+# so it is unit-testable on its own.
+managed_proxy_render() {
+  mkdir -p -- "$MANAGED_PROXY_DIR/sites"
+  local email; email=$(env_get ACME_EMAIL "")
+  {
+    printf '{\n'
+    [[ -n $email ]] && printf '\temail %s\n' "$email"
+    printf '}\n\n'
+    local f slug domain alias
+    for f in "$MANAGED_PROXY_DIR"/sites/*.domain; do
+      [[ -e $f ]] || continue
+      slug=$(basename -- "$f" .domain)
+      domain=$(head -n1 -- "$f" 2>/dev/null | tr -d '[:space:]')
+      [[ $domain =~ ^[A-Za-z0-9.-]{3,253}$ ]] || continue
+      alias=$(managed_web_alias "$slug")
+      printf '%s {\n\treverse_proxy %s:8080\n\tencode zstd gzip\n\theader -Server\n}\n\n' "$domain" "$alias"
+    done
+    # Extra static routes: other services the host already runs (e.g. an x-ui / 3x-ui panel) that
+    # should share :443 behind this proxy. Each sites/*.proxy file is 3 lines: domain, scheme, upstream.
+    local scheme upstream
+    for f in "$MANAGED_PROXY_DIR"/sites/*.proxy; do
+      [[ -e $f ]] || continue
+      domain=$(sed -n 1p -- "$f" 2>/dev/null | tr -d '[:space:]')
+      scheme=$(sed -n 2p -- "$f" 2>/dev/null | tr -d '[:space:]')
+      upstream=$(sed -n 3p -- "$f" 2>/dev/null | tr -d '[:space:]')
+      [[ $domain =~ ^[A-Za-z0-9.-]{3,253}$ ]] || continue
+      [[ $upstream =~ ^[A-Za-z0-9._-]+:[0-9]{2,5}$ ]] || continue
+      [[ $scheme == https ]] || scheme=http
+      if [[ $scheme == https ]]; then
+        # The panel serves its own (often self-signed) TLS; skip verification of that inner hop.
+        printf '%s {\n\treverse_proxy https://%s {\n\t\ttransport http {\n\t\t\ttls_insecure_skip_verify\n\t\t}\n\t}\n\theader -Server\n}\n\n' "$domain" "$upstream"
+      else
+        printf '%s {\n\treverse_proxy %s\n\theader -Server\n}\n\n' "$domain" "$upstream"
+      fi
+    done
+  } >"$MANAGED_PROXY_DIR/Caddyfile.tmp"
+  mv -f "$MANAGED_PROXY_DIR/Caddyfile.tmp" "$MANAGED_PROXY_DIR/Caddyfile"
+}
+
+# (Re)write the shared Caddyfile from every tenant mapping, create the proxy stack if needed, and
+# reload Caddy in place (no downtime for the other tenants).
+managed_proxy_sync() {
+  require_docker
+  managed_proxy_net
+  mkdir -p -- "$MANAGED_PROXY_DIR/sites"
+  local email; email=$(env_get ACME_EMAIL "")
+  local https_port http_port
+  https_port=$(env_get MANAGED_HTTPS_PORT 443); https_port=${https_port:-443}
+  http_port=$(env_get MANAGED_HTTP_PORT 80); http_port=${http_port:-80}
+
+  managed_proxy_render
+
+  # The shared Caddy compose: created once, reused. It owns the host's 80/443. `extra_hosts` lets
+  # Caddy reach services that run on the host itself (e.g. an x-ui panel) via host.docker.internal.
+  # Rewrite it when missing OR when it predates extra_hosts, so an in-place upgrade picks it up.
+  local compose_changed=0
+  if [[ ! -f $MANAGED_PROXY_DIR/docker-compose.yml ]] || ! grep -q "host-gateway" "$MANAGED_PROXY_DIR/docker-compose.yml" 2>/dev/null; then
+    cat >"$MANAGED_PROXY_DIR/docker-compose.yml" <<EOF
+name: mb_proxy
+services:
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    ports:
+      - "${http_port}:80"
+      - "${https_port}:443"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [ proxy ]
+networks:
+  proxy:
+    name: $MANAGED_PROXY_NET
+    external: true
+volumes:
+  caddy_data:
+  caddy_config:
+EOF
+    chown -R "$APP_UID:$APP_UID" -- "$MANAGED_PROXY_DIR" 2>/dev/null || true
+    compose_changed=1
+  fi
+
+  # Start it if it is not up; recreate when the compose changed (to apply extra_hosts); otherwise
+  # reload the Caddyfile in place (no downtime for the other tenants).
+  if [[ -z $(managed_proxy_compose ps -q caddy 2>/dev/null) || $compose_changed == 1 ]]; then
+    managed_proxy_compose up -d 2>&1
+  else
+    managed_proxy_compose exec -w /etc/caddy caddy caddy reload --config /etc/caddy/Caddyfile 2>&1 \
+      || managed_proxy_compose up -d 2>&1   # reload failed (e.g. first domain) -> recreate
+  fi
+}
+
+# managed_proxy_upstream RAW -- normalise an upstream for the Caddy container. A bare port, or
+# host:port. localhost / 127.0.0.1 are rewritten to host.docker.internal so a service running on the
+# host itself (not in Docker) is reachable from inside the Caddy container.
+managed_proxy_upstream() {
+  local u=$1
+  [[ $u =~ ^[0-9]{2,5}$ ]] && u="host.docker.internal:$u"
+  u=${u/#localhost:/host.docker.internal:}
+  u=${u/#127.0.0.1:/host.docker.internal:}
+  printf '%s\n' "$u"
+}
+
+# managed_proxy_add DOMAIN UPSTREAM [http|https] -- front another service (e.g. an existing x-ui /
+# 3x-ui panel) with the shared Caddy so it shares :443 and gets its own auto HTTPS certificate.
+managed_proxy_add() {
+  local domain=$1 upstream=${2:-} scheme=${3:-http} safe out
+  [[ $domain =~ ^[A-Za-z0-9.-]{3,253}$ ]] || die "Invalid domain: ${domain:-<none>}"
+  [[ -n $upstream ]] || die "Usage: V2hypeVpn proxy add <domain> <host:port|port> [http|https]"
+  upstream=$(managed_proxy_upstream "$upstream")
+  [[ $upstream =~ ^[A-Za-z0-9._-]+:[0-9]{2,5}$ ]] || die "Invalid upstream: use host:port or a port number."
+  [[ $scheme == https ]] || scheme=http
+  mkdir -p -- "$MANAGED_PROXY_DIR/sites"
+  safe=$(printf '%s' "$domain" | tr -c 'A-Za-z0-9.-' '_')
+  printf '%s\n%s\n%s\n' "$domain" "$scheme" "$upstream" >"$MANAGED_PROXY_DIR/sites/xtra-$safe.proxy"
+  out=$(managed_proxy_sync 2>&1) || { err "$out"; return 1; }
+  ok "Route added: https://$domain  ->  $scheme://$upstream"
+  info "Checklist:"
+  info "  1. $domain must have an A record pointing to this server."
+  info "  2. The panel must listen on $upstream (move it OFF :443 so Caddy can own :443)."
+  info "  3. Give it a minute, then open https://$domain"
+}
+
+# managed_proxy_rm DOMAIN -- remove an extra route.
+managed_proxy_rm() {
+  local domain=${1:-} safe
+  [[ -n $domain ]] || die "Usage: V2hypeVpn proxy rm <domain>"
+  safe=$(printf '%s' "$domain" | tr -c 'A-Za-z0-9.-' '_')
+  rm -f -- "$MANAGED_PROXY_DIR/sites/xtra-$safe.proxy"
+  managed_proxy_sync >/dev/null 2>&1 || true
+  ok "Route removed: $domain"
+}
+
+# managed_proxy_list -- show the extra (non-tenant) routes.
+managed_proxy_list() {
+  local f domain scheme upstream found=0
+  for f in "$MANAGED_PROXY_DIR"/sites/*.proxy; do
+    [[ -e $f ]] || continue
+    domain=$(sed -n 1p -- "$f"); scheme=$(sed -n 2p -- "$f"); upstream=$(sed -n 3p -- "$f")
+    printf '  %s  ->  %s://%s\n' "$domain" "$scheme" "$upstream"; found=1
+  done
+  [[ $found == 1 ]] || info "No extra proxy routes yet. Add one with: V2hypeVpn proxy add <domain> <host:port> [http|https]"
+}
+
+# managed_web_up slug -- run (or refresh) the tenant's own web container, joined to BOTH the
+# tenant's private network (to reach its postgres/redis) and the shared proxy network (so Caddy can
+# reach it). It reuses the tenant's .env, so it shares the bot's database exactly like the bot does.
+managed_web_up() { # slug
+  local slug=$1 dir="$MANAGED_ROOT/$slug" alias image net
+  [[ -f $dir/.env ]] || { printf 'tenant %s is not provisioned\n' "$slug"; return 1; }
+  alias=$(managed_web_alias "$slug")
+  net="mb_${slug}_default"   # the tenant compose's default network
+  image=$(env_get WEB_IMAGE "v2hypevpn-web:latest"); image=${image:-v2hypevpn-web:latest}
+  # Build the web image once if it is missing (the seller host has the repo at $DIR).
+  if ! docker image inspect "$image" >/dev/null 2>&1; then
+    docker build -t "$image" -f "$DIR/Dockerfile.web" "$DIR" >/dev/null 2>&1 \
+      || { printf 'could not build the website image\n'; return 1; }
+  fi
+  managed_proxy_net
+  docker rm -f "$alias" >/dev/null 2>&1 || true
+  # Start on the tenant network first (for DB), then attach the shared proxy network with the alias.
+  docker run -d --name "$alias" --restart unless-stopped \
+    --env-file "$dir/.env" \
+    -e POSTGRES_HOST=postgres -e POSTGRES_PORT=5432 -e REDIS_HOST=redis -e REDIS_PORT=6379 \
+    --network "$net" \
+    --label "mb.slug=$slug" \
+    "$image" >/dev/null 2>&1 || { printf 'could not start the website container\n'; return 1; }
+  docker network connect --alias "$alias" "$MANAGED_PROXY_NET" "$alias" >/dev/null 2>&1 || true
+  return 0
+}
+
+managed_web_down() { # slug
+  docker rm -f "$(managed_web_alias "$1")" >/dev/null 2>&1 || true
+}
+
+# managed_site_set slug domain -- point a tenant's website at `domain` and get its certificate.
+managed_site_set() { # slug domain
+  local slug=$1 domain=$2 out dir="$MANAGED_ROOT/$slug"
+  [[ $domain =~ ^[A-Za-z0-9.-]{3,253}$ ]] || { printf 'bad domain'; return 1; }
+  # Record the public address in the tenant's env so its web container links to https://domain.
+  if [[ -f $dir/.env ]]; then
+    sed -i '/^SITE_URL=/d' "$dir/.env"
+    printf 'SITE_URL=https://%s\n' "$domain" >>"$dir/.env"
+  fi
+  out=$(managed_web_up "$slug" 2>&1) || { printf '%s' "$out"; return 1; }
+  mkdir -p -- "$MANAGED_PROXY_DIR/sites"
+  printf '%s\n' "$domain" >"$MANAGED_PROXY_DIR/sites/$slug.domain"
+  chown "$APP_UID:$APP_UID" -- "$MANAGED_PROXY_DIR/sites/$slug.domain" 2>/dev/null || true
+  out=$(managed_proxy_sync 2>&1) || { printf '%s' "$out"; return 1; }
+  return 0
+}
+
+managed_site_off() { # slug
+  local slug=$1
+  rm -f -- "$MANAGED_PROXY_DIR/sites/$slug.domain"
+  managed_web_down "$slug"
+  managed_proxy_sync >/dev/null 2>&1 || true
+  managed_site_write "$slug" '{"state":"","domain":""}'
+}
+
+# managed_site_write slug json -- the durable site-status file the bot reads for this tenant.
+managed_site_write() { # slug json
+  mkdir -p -- "$MANAGED_CTL/sites-status"
+  local tmp="$MANAGED_CTL/sites-status/.$1.tmp"
+  printf '%s\n' "$2" >"$tmp"
+  chown "$APP_UID:$APP_UID" -- "$tmp" 2>/dev/null || true
+  mv -f -- "$tmp" "$MANAGED_CTL/sites-status/$1.json"
+}
+
+# managed_site_state slug domain -- "STATE|ISSUER|EXPIRY" for a tenant domain, checked against the
+# shared proxy on 443 with the domain as SNI (same method as the single-site web_cert_state).
+managed_site_state() { # slug domain
+  local domain=$1 port issuer expiry text pem
+  port=$(env_get MANAGED_HTTPS_PORT 443); port=${port:-443}
+  command -v openssl >/dev/null 2>&1 || { printf 'unknown||\n'; return 0; }
+  pem=$(printf '' | timeout 15 openssl s_client -connect "127.0.0.1:$port" -servername "$domain" 2>/dev/null \
+    | openssl x509 2>/dev/null) || pem=""
+  [[ -n $pem ]] || { printf 'none||\n'; return 0; }
+  text=$(printf '%s\n' "$pem" | openssl x509 -noout -issuer -enddate 2>/dev/null)
+  issuer=$(printf '%s\n' "$text" | sed -n 's/^issuer=//p' | sed 's/.*CN *= *//; s/,.*//' | head -n1)
+  expiry=$(printf '%s\n' "$text" | sed -n 's/^notAfter=//p' | head -n1)
+  if printf '%s' "$issuer" | grep -qi "caddy local"; then
+    printf 'internal|%s|%s\n' "$issuer" "$expiry"
+    return 0
+  fi
+  # The served certificate must be for this tenant's domain, not whatever else answers on the port.
+  if ! cert_covers_domain "$pem" "$domain"; then
+    printf 'foreign|%s|%s\n' "$issuer" "$expiry"
+    return 0
+  fi
+  printf 'ok|%s|%s\n' "$issuer" "$expiry"
+}
+
+# managed_site_report slug domain -- wait briefly for the certificate, then one `site=` line for the
+# bot (parsed on the bot side, same shape as the single-site cert line).
+managed_site_report() { # slug domain
+  local slug=$1 domain=$2 waited=0 state issuer expiry reason line
+  while :; do
+    IFS='|' read -r state issuer expiry <<<"$(managed_site_state "$slug" "$domain")"
+    [[ $state == ok ]] && break
+    (( waited >= 120 )) && break
+    sleep 5; waited=$((waited + 5))
+  done
+  case $state in
+    ok) line="site=ok domain=$domain issuer=${issuer:-?} until=${expiry:-?}"
+        managed_site_write "$slug" "{\"state\":\"ok\",\"domain\":\"$domain\",\"issuer\":\"$(json_escape "${issuer:-}")\",\"until\":\"$(json_escape "${expiry:-}")\",\"at\":$(date +%s)}" ;;
+    foreign)
+      reason="port $(env_get MANAGED_HTTPS_PORT 443) is served by another program whose certificate is for a different domain"
+      line="site=foreign domain=$domain reason=$reason"
+      managed_site_write "$slug" "{\"state\":\"foreign\",\"domain\":\"$domain\",\"reason\":\"$(json_escape "$reason")\",\"at\":$(date +%s)}" ;;
+    internal|none)
+      reason=$(managed_proxy_compose logs --tail 400 caddy 2>/dev/null \
+        | grep -iE "could not get certificate|challenge failed|no solvers|urn:ietf:params:acme|timeout|connection refused" \
+        | tail -n1 | sed 's/\x1b\[[0-9;]*m//g' | cut -c1-200)
+      line="site=$state domain=$domain reason=${reason:-unknown}"
+      managed_site_write "$slug" "{\"state\":\"$state\",\"domain\":\"$domain\",\"reason\":\"$(json_escape "${reason:-unknown}")\",\"at\":$(date +%s)}" ;;
+    *) line="site=unknown domain=$domain"
+       managed_site_write "$slug" "{\"state\":\"unknown\",\"domain\":\"$domain\",\"at\":$(date +%s)}" ;;
+  esac
+  printf '%s\n' "$line"
+}
+
+managed_state() { # slug -> running|stopped|error|missing
+  local slug=$1 out
+  [[ -f $MANAGED_ROOT/$slug/docker-compose.yml ]] || { printf 'missing'; return; }
+  out=$(managed_compose "$slug" ps -q bot 2>/dev/null)
+  if [[ -z $out ]]; then printf 'stopped'; return; fi
+  if docker inspect -f '{{.State.Running}}' "$out" 2>/dev/null | grep -q true; then printf 'running'; else printf 'error'; fi
+}
+
+agent_managed() {
+  local dir="$MANAGED_CTL/jobs" f body id action slug out rc
+  [[ -d $dir ]] || return 0
+  shopt -s nullglob
+  for f in "$dir"/*.json; do
+    body=$(head -c 12000 -- "$f" 2>/dev/null) || body=""
+    rm -f -- "$f"
+    id=$(json_string id "$body"); action=$(json_string action "$body"); slug=$(json_string slug "$body")
+    [[ $id =~ ^[A-Za-z0-9_-]{1,48}$ && $slug =~ ^mb[a-f0-9]{6,20}$ ]] || { [[ -n $id ]] && managed_result "$id" '{"ok":false,"error":"bad job"}'; continue; }
+    rc=0
+    case $action in
+      provision|update)
+        out=$(managed_provision "$slug" \
+          "$(json_string token "$body")" "$(json_number admin_id "$body")" "$(json_string image "$body")" \
+          "$(json_string secret_key "$body")" "$(json_string pg_password "$body")" "$(json_string redis_password "$body")" \
+          "$(json_string license_code "$body")" "$(json_bool site_enabled "$body")" 2>&1) || rc=$?
+        ;;
+      start)   out=$(managed_compose "$slug" up -d 2>&1) || rc=$? ;;
+      stop)    out=$(managed_compose "$slug" stop 2>&1) || rc=$? ;;
+      restart) out=$(managed_compose "$slug" restart 2>&1 || managed_compose "$slug" up -d 2>&1) || rc=$? ;;
+      remove)  managed_remove "$slug"; managed_write_status "$slug" removed; managed_result "$id" '{"ok":true}'; continue ;;
+      site_set)
+        local sdomain; sdomain=$(json_string domain "$body")
+        out=$(managed_site_set "$slug" "$sdomain" 2>&1)
+        if [[ $? -eq 0 ]]; then
+          managed_result "$id" "{\"ok\":true,\"site\":\"$(json_escape "$(managed_site_report "$slug" "$sdomain")")\"}"
+        else
+          managed_result "$id" "{\"ok\":false,\"error\":\"$(json_escape "$(printf '%s' "$out" | tail -c 400)")\"}"
+        fi
+        continue ;;
+      site_off)
+        managed_site_off "$slug"
+        managed_result "$id" '{"ok":true,"site":"site=off"}'
+        continue ;;
+      logs)    out=$(managed_compose "$slug" logs --no-color --tail "$(json_number tail "$body")" bot worker 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | tail -c 3000) || rc=$?
+               managed_write_status "$slug" "$(managed_state "$slug")" "" "$out"
+               managed_result "$id" "{\"ok\":true,\"logs\":\"$(json_escape "$out")\"}"; continue ;;
+      refresh) managed_write_status "$slug" "$(managed_state "$slug")"; managed_result "$id" '{"ok":true}'; continue ;;
+      *)       managed_result "$id" '{"ok":false,"error":"unknown action"}'; continue ;;
+    esac
+    if ((rc == 0)); then
+      managed_write_status "$slug" "$(managed_state "$slug")"
+      managed_result "$id" '{"ok":true}'
+    else
+      managed_write_status "$slug" error "$(printf '%s' "$out" | tail -c 600)"
+      managed_result "$id" "{\"ok\":false,\"error\":\"$(json_escape "$(printf '%s' "$out" | tail -c 600)")\"}"
+    fi
+  done
+  shopt -u nullglob
+}
+
+agent_setup() {
+  if [[ ${VIPBOT_SKIP_AGENT:-0} == 1 || $EUID -ne 0 ]]; then
+    return 0
+  fi
+  mkdir -p -- "$CONTROL_DIR"
+  mkdir -p -- "$MANAGED_CTL/jobs" "$MANAGED_CTL/results" "$MANAGED_CTL/status"
+  chown -R "$APP_UID:$APP_UID" -- "$MANAGED_CTL" 2>/dev/null || true
+  chown "$APP_UID:$APP_UID" -- "$CONTROL_DIR" 2>/dev/null || true
+  chmod 750 -- "$CONTROL_DIR"
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    cat >"/etc/systemd/system/$AGENT_UNIT.service" <<EOF
+[Unit]
+Description=V2hypeVpn updater agent (requests from the bot's admin panel)
+
+[Service]
+Type=oneshot
+ExecStart=$BIN_DIR/V2hypeVpn agent
+TimeoutStartSec=3600
+EOF
+    cat >"/etc/systemd/system/$AGENT_UNIT.path" <<EOF
+[Unit]
+Description=V2hypeVpn updater requests
+
+[Path]
+PathExists=$CONTROL_DIR/request.json
+PathModified=$MANAGED_CTL/jobs
+Unit=$AGENT_UNIT.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now "$AGENT_UNIT.path" >/dev/null 2>&1
+    # a timer as a safety net so hosted-bot jobs are never missed
+    cat >"/etc/systemd/system/$AGENT_UNIT.timer" <<EOF
+[Unit]
+Description=V2hypeVpn agent heartbeat (hosted bots)
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl enable --now "$AGENT_UNIT.timer" >/dev/null 2>&1
+  else
+    printf '* * * * * root %s agent >/dev/null 2>&1\n' "$BIN_DIR/V2hypeVpn" >"/etc/cron.d/$AGENT_UNIT"
+  fi
+  printf '{"installed":true,"at":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$CONTROL_DIR/agent.json"
+  chown "$APP_UID:$APP_UID" -- "$CONTROL_DIR/agent.json" 2>/dev/null || true
+}
+
+# ----------------------------------------------------------------------------- seller key
+
+# ensure_seller_key - a git (seller) install without the signing key would lock itself after the update.
+ensure_seller_key() {
+  local key
+  if [[ -n $(env_get LICENSE_SIGNING_KEY) || -n $(env_get LICENSE_CODE) || ${VIPBOT_ALLOW_UNLICENSED:-0} == 1 ]]; then
+    return 0
+  fi
+  warn "No seller signing key in .env: after this update the bot asks for a license code in Telegram."
+  if [[ $ASSUME_YES == 1 ]]; then
+    return 0
+  fi
+  if confirm "Enter the seller signing key now (the seller's own bot)?" "Enter the key" "Skip"; then
+    read_line key "Seller signing key: "
+    trim_var key
+    if [[ $key =~ ^[A-Za-z0-9_-]{43}=?$ ]]; then
+      save_setting LICENSE_SIGNING_KEY "$key"
+      configure_license_server
+    else
+      err "Invalid key format; skipped."
+    fi
+  fi
+}
+
+# configure_license_server - the address customers use and the published port (seller only).
+configure_license_server() {
+  local url port ip default
+  port=$(env_get LICENSE_SERVER_PORT)
+  port=${port:-8787}
+  url=$(env_get LICENSE_PUBLIC_URL)
+  ip=$(curl -fsS --max-time 8 https://api.ipify.org 2>/dev/null </dev/null) || ip=""
+  default=${url:-"http://${ip:-SERVER-IP}:$port"}
+  read_line url "Public address of the license server [$default]: "
+  trim_var url
+  url=${url:-$default}
+  if [[ ! $url =~ ^https?://[^[:space:]]+$ ]]; then
+    err "The address must start with http:// or https://"
+    return 0
+  fi
+  save_setting LICENSE_PUBLIC_URL "${url%/}"
+  save_setting LICENSE_SERVER_PORT "$port"
+  cat >"$DIR/docker-compose.license.yml" <<EOF
+# Seller only: publishes the license server; customers install from it (V2hypeVpn -> Settings changes it).
+services:
+  bot:
+    ports:
+      - "$port:$port"
+EOF
+  ok "Customers install with: bash <(curl -fsSL ${url%/}/install)"
+}
+
+# ----------------------------------------------------------------------------- .env
+
+# env_unquote RAW - value as Docker Compose reads it (quotes removed, inline comment dropped).
+env_unquote() {
+  local v=$1
+  v=${v#"${v%%[![:space:]]*}"}
+  case $v in
+    \"*)
+      v=${v:1}
+      v=${v%\"*}
+      v=${v//\\\"/\"}
+      v=${v//\\\\/\\}
+      ;;
+    \'*)
+      v=${v:1}
+      v=${v%%\'*}
+      ;;
+    *)
+      v=${v%%[[:space:]]#*}
+      v=${v%"${v##*[![:space:]]}"}
+      ;;
+  esac
+  printf '%s' "$v"
+}
+
+# env_get KEY [DEFAULT] - value of the last KEY=... line of .env.
+env_get() {
+  local key=$1 default=${2:-} line raw="" found=0
+  local re="^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=(.*)$"
+  if [[ -r $ENV_FILE ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      line=${line%$'\r'}
+      if [[ $line =~ $re ]]; then
+        raw=${BASH_REMATCH[2]}
+        found=1
+      fi
+    done <"$ENV_FILE"
+  fi
+  if [[ $found == 1 ]]; then
+    raw=$(env_unquote "$raw")
+  fi
+  printf '%s\n' "${raw:-$default}"
+}
+
+# env_quote VALUE - a .env-safe representation (plain, or single-quoted so that Compose does
+# not interpolate `$`). Values with newlines or single quotes are refused.
+env_quote() {
+  local v=$1
+  if [[ $v == *$'\n'* || $v == *$'\r'* ]]; then
+    return 1
+  fi
+  if [[ -z $v || $v =~ ^[A-Za-z0-9_./:@,+=-]+$ ]]; then
+    printf '%s' "$v"
+  elif [[ $v != *"'"* ]]; then
+    printf "'%s'" "$v"
+  else
+    return 1
+  fi
+}
+
+# env_set KEY VALUE - replace the KEY line in .env (other lines and comments are kept; the key is
+# appended when missing). The file is rewritten atomically with mode 600.
+env_set() {
+  local key=$1 quoted tmp
+  quoted=$(env_quote "$2") || return 1
+  tmp=$(mktemp "$DIR/.env.tmp.XXXXXX") || return 1
+  chmod 600 -- "$tmp"
+  if [[ -f $ENV_FILE ]]; then
+    if ! VB_KEY=$key VB_LINE="$key=$quoted" awk '
+      BEGIN { key = ENVIRON["VB_KEY"]; line = ENVIRON["VB_LINE"]; done = 0 }
+      {
+        raw = $0
+        sub(/\r$/, "", raw)
+        if (raw ~ ("^[ \t]*(export[ \t]+)?" key "[ \t]*=")) {
+          if (!done) { print line; done = 1 }
+          next
+        }
+        print
+      }
+      END { if (!done) print line }
+    ' "$ENV_FILE" >"$tmp"; then
+      rm -f -- "$tmp"
+      return 1
+    fi
+  else
+    printf '%s=%s\n' "$key" "$quoted" >"$tmp"
+  fi
+  mv -f -- "$tmp" "$ENV_FILE"
+  chmod 600 -- "$ENV_FILE"
+}
+
+backup_env() {
+  if [[ -f $ENV_FILE ]]; then
+    cp -p -- "$ENV_FILE" "$ENV_FILE.bak"
+    chmod 600 -- "$ENV_FILE.bak"
+  fi
+}
+
+save_setting() {
+  backup_env
+  if ! env_set "$1" "$2"; then
+    die "Could not write $1 to $ENV_FILE."
+  fi
+  ok "$1 saved in $ENV_FILE (previous file: $ENV_FILE.bak)"
+}
+
+mask_secret() {
+  local s=$1
+  if [[ -z $s ]]; then
+    printf '(empty)\n'
+  elif ((${#s} <= 10)); then
+    printf '********\n'
+  else
+    printf '%s********%s\n' "${s:0:4}" "${s: -4}"
+  fi
+}
+
+mask_token() {
+  local t=$1
+  if [[ -z $t ]]; then
+    printf '(not set)\n'
+  elif [[ $t == *:* && ${#t} -gt 12 ]]; then
+    printf '%s:********%s\n' "${t%%:*}" "${t: -4}"
+  else
+    mask_secret "$t"
+  fi
+}
+
+pg_user() { env_get POSTGRES_USER vipbot; }
+pg_db() { env_get POSTGRES_DB vipbot; }
+
+# ----------------------------------------------------------------------------- HTTP / Telegram
+
+# http_request URL CONFIG_EXTRA [curl args...] - sets HTTP_CODE (000 = unreachable) and HTTP_BODY.
+# The URL (and optional headers) go through curl's config on stdin, so secrets such as the bot
+# token never appear in the process list.
+http_request() {
+  local url=$1 extra=$2 out
+  shift 2
+  out=$({
+    printf 'url = "%s"\n' "$url"
+    if [[ -n $extra ]]; then
+      printf '%s\n' "$extra"
+    fi
+  } | curl -sS --connect-timeout 10 -K - -w '\n%{http_code}' "$@" 2>&1) || true
+  HTTP_CODE=${out##*$'\n'}
+  HTTP_BODY=${out%$'\n'*}
+  if [[ ! $HTTP_CODE =~ ^[0-9]{3}$ ]]; then
+    HTTP_CODE=000
+  fi
+}
+
+json_string() { # json_string FIELD TEXT
+  local re="\"$1\"[[:space:]]*:[[:space:]]*\"([^\"]*)\""
+  if [[ $2 =~ $re ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  fi
+}
+
+tg_api_base() {
+  local base
+  base=$(env_get TELEGRAM_API_URL)
+  base=${base%/}
+  printf '%s\n' "${base:-$DEFAULT_TG_API}"
+}
+
+# tg_call TOKEN METHOD [curl args...] - call the Bot API (TELEGRAM_API_URL is honored; when that
+# custom server is not reachable from the host, api.telegram.org is used).
+tg_call() {
+  local token=$1 method=$2 base
+  shift 2
+  base=$(tg_api_base)
+  http_request "$base/bot$token/$method" "" "$@"
+  if [[ $HTTP_CODE == 000 && $base != "$DEFAULT_TG_API" ]]; then
+    http_request "$DEFAULT_TG_API/bot$token/$method" "" "$@"
+  fi
+}
+
+# tg_get_me TOKEN - 0: valid (TG_USERNAME set), 1: rejected by Telegram, 2: not reachable.
+tg_get_me() {
+  TG_USERNAME=""
+  TG_ERROR=""
+  tg_call "$1" getMe --max-time 20
+  if [[ $HTTP_CODE == 200 && $HTTP_BODY =~ \"ok\"[[:space:]]*:[[:space:]]*true ]]; then
+    TG_USERNAME=$(json_string username "$HTTP_BODY")
+    return 0
+  fi
+  TG_ERROR=$(json_string description "$HTTP_BODY")
+  if [[ -z $TG_ERROR ]]; then
+    if [[ $HTTP_CODE == 000 ]]; then
+      TG_ERROR="the Telegram API is not reachable"
+    else
+      TG_ERROR="HTTP $HTTP_CODE"
+    fi
+  fi
+  if [[ $HTTP_CODE == 401 || $HTTP_CODE == 404 ]]; then
+    return 1
+  fi
+  return 2
+}
+
+# ----------------------------------------------------------------------------- helpers
+
+human_bytes() {
+  awk -v b="${1:-0}" 'BEGIN {
+    split("B KB MB GB TB", u, " "); i = 1
+    while (b >= 1024 && i < 5) { b /= 1024; i++ }
+    if (i == 1) printf "%d %s\n", b, u[i]; else printf "%.1f %s\n", b, u[i]
+  }'
+}
+
+file_size() {
+  local size
+  size=$(stat -c %s -- "$1" 2>/dev/null) || size=$(wc -c <"$1" 2>/dev/null) || size=0
+  printf '%s\n' "${size//[[:space:]]/}"
+}
+
+valid_token() { [[ $1 =~ $TOKEN_RE ]]; }
+
+# normalize_ids RAW - "1, 2,2" -> "1,2"; fails on anything that is not a positive numeric ID.
+normalize_ids() {
+  local raw=${1//[[:space:]]/} part out="" seen=","
+  local -a parts=()
+  raw=${raw//،/,}
+  IFS=',' read -r -a parts <<<"$raw"
+  for part in "${parts[@]}"; do
+    if [[ -z $part ]]; then
+      continue
+    fi
+    if [[ ! $part =~ ^[0-9]{1,15}$ ]] || ((10#$part == 0)); then
+      return 1
+    fi
+    part=$((10#$part))
+    if [[ $seen != *",$part,"* ]]; then
+      seen+="$part,"
+      out+="${out:+,}$part"
+    fi
+  done
+  if [[ -z $out ]]; then
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
+
+valid_timezone() {
+  local tz=$1 zdir=${VIPBOT_ZONEINFO_DIR:-/usr/share/zoneinfo} magic
+  if [[ ! $tz =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$ ]]; then
+    return 1
+  fi
+  case $tz in
+    posix/* | right/* | localtime | posixrules | Factory) return 1 ;;
+  esac
+  if [[ -d $zdir ]]; then
+    if [[ ! -f $zdir/$tz ]]; then
+      return 1
+    fi
+    magic=$(head -c 4 -- "$zdir/$tz" 2>/dev/null) || magic=""
+    [[ $magic == TZif ]]
+  fi
+}
+
+# ----------------------------------------------------------------------------- 1) status
+
+os_name() {
+  local name=""
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    name=$(. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-${NAME:-}}") || name=""
+  fi
+  printf '%s\n' "${name:-$(uname -s 2>/dev/null || echo unknown)}"
+}
+
+host_uptime() {
+  local seconds _rest d h m
+  if [[ -r /proc/uptime ]] && read -r seconds _rest </proc/uptime; then
+    seconds=${seconds%%.*}
+    d=$((seconds / 86400)) h=$((seconds % 86400 / 3600)) m=$((seconds % 3600 / 60))
+    if ((d > 0)); then
+      printf '%dd %dh %dm\n' "$d" "$h" "$m"
+    else
+      printf '%dh %dm\n' "$h" "$m"
+    fi
+  else
+    printf 'n/a\n'
+  fi
+}
+
+cpu_sample() { # prints "total idle" from the first line of /proc/stat
+  local _cpu user nice system idle iowait irq softirq steal _rest
+  read -r _cpu user nice system idle iowait irq softirq steal _rest </proc/stat || return 1
+  printf '%s %s\n' "$((user + nice + system + idle + iowait + irq + softirq + steal))" "$((idle + iowait))"
+}
+
+cpu_summary() {
+  local cores load="n/a" usage="n/a" s1 s2 t1 i1 t2 i2 l1 l2 l3 _rest
+  cores=$(nproc 2>/dev/null) || cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null) || cores="?"
+  if [[ -r /proc/loadavg ]] && read -r l1 l2 l3 _rest </proc/loadavg; then
+    load="$l1 $l2 $l3"
+  fi
+  if [[ -r /proc/stat ]]; then
+    if s1=$(cpu_sample) && sleep 0.5 && s2=$(cpu_sample); then
+      read -r t1 i1 <<<"$s1"
+      read -r t2 i2 <<<"$s2"
+      if ((t2 > t1)); then
+        usage="$((100 * ((t2 - t1) - (i2 - i1)) / (t2 - t1)))%"
+      fi
+    fi
+  fi
+  printf '%s cores | load average %s | usage %s\n' "$cores" "$load" "$usage"
+}
+
+mem_summary() {
+  local key value _unit total=0 avail=0 used
+  if [[ ! -r /proc/meminfo ]]; then
+    printf 'n/a\n'
+    return 0
+  fi
+  while read -r key value _unit; do
+    case $key in
+      MemTotal:) total=$value ;;
+      MemAvailable:) avail=$value ;;
+    esac
+  done </proc/meminfo
+  if ((total <= 0)); then
+    printf 'n/a\n'
+    return 0
+  fi
+  used=$((total - avail))
+  printf '%s used / %s total (%d%%)\n' "$(human_bytes $((used * 1024)))" "$(human_bytes $((total * 1024)))" \
+    "$((100 * used / total))"
+}
+
+disk_summary() {
+  local line target=$DIR total used pct mount
+  if [[ ! -d $target ]]; then
+    target=/
+  fi
+  line=$(df -Pk -- "$target" 2>/dev/null | awk 'NR == 2 { print $2, $3, $5, $6 }') || line=""
+  if [[ -z $line ]]; then
+    printf 'n/a\n'
+    return 0
+  fi
+  read -r total used pct mount <<<"$line"
+  printf '%s used / %s total (%s) on %s\n' "$(human_bytes $((used * 1024)))" "$(human_bytes $((total * 1024)))" \
+    "$pct" "$mount"
+}
+
+worker_heartbeat() {
+  local password out now age
+  local -a cli=(redis-cli --no-auth-warning)
+  password=$(env_get REDIS_PASSWORD)
+  if [[ -n $password ]]; then
+    cli+=(-a "$password")
+  fi
+  cli+=(-n 1 GET vipbot:worker:heartbeat)
+  if ! out=$(compose exec -T redis "${cli[@]}" 2>/dev/null); then
+    printf 'unknown (Redis is not reachable)\n'
+    return 0
+  fi
+  out=${out//[[:space:]]/}
+  if [[ $out =~ ^[0-9]+$ ]]; then
+    now=$(date +%s)
+    age=$((now - out))
+    if ((age < 0)); then
+      age=0
+    fi
+    if ((age <= 180)); then
+      printf '%salive%s (last heartbeat %ss ago)\n' "$C_GREEN" "$C_RESET" "$age"
+    else
+      printf '%sstale%s (last heartbeat %ss ago)\n' "$C_YELLOW" "$C_RESET" "$age"
+    fi
+  else
+    printf '%sDOWN%s (no heartbeat in the last 3 minutes)\n' "$C_RED" "$C_RESET"
+  fi
+}
+
+database_size() {
+  local out
+  if ! out=$(compose exec -T postgres psql -U "$(pg_user)" -d "$(pg_db)" -Atc \
+    "select pg_size_pretty(pg_database_size(current_database()))" 2>/dev/null); then
+    printf 'unknown (PostgreSQL is not reachable)\n'
+    return 0
+  fi
+  out=${out%%$'\n'*}
+  printf '%s\n' "${out:-unknown}"
+}
+
+action_status() {
+  local out dv cv branch ids
+  local -a id_list=()
+
+  printf '\n%sV2hypeVpn status%s  (%s)\n' "$C_BOLD" "$C_RESET" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+
+  section "Host"
+  kv "OS" "$(os_name)"
+  kv "Kernel" "$(uname -r 2>/dev/null || echo unknown)"
+  kv "Uptime" "$(host_uptime)"
+  kv "CPU" "$(cpu_summary)"
+  kv "Memory" "$(mem_summary)"
+  kv "Disk" "$(disk_summary)"
+
+  section "Docker"
+  if ! command -v docker >/dev/null 2>&1; then
+    kv "Docker" "not installed"
+  else
+    dv=$(docker version --format '{{.Server.Version}}' 2>/dev/null) || dv=""
+    cv=$(docker compose version --short 2>/dev/null) || cv=""
+    kv "Engine" "${dv:-not reachable (is the docker service running?)}"
+    kv "Compose" "${cv:-not available}"
+  fi
+
+  section "Containers"
+  show_containers
+
+  section "Resource usage"
+  ids=$(compose ps -q 2>/dev/null) || ids=""
+  if [[ -n $ids ]]; then
+    mapfile -t id_list <<<"$ids"
+    if out=$(docker stats --no-stream \
+      --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.NetIO}}\t{{.PIDs}}' \
+      "${id_list[@]}" 2>&1); then
+      printf '%s\n' "$out" | indent
+    else
+      warn "Could not read container statistics: ${out%%$'\n'*}"
+    fi
+  else
+    info "  No running containers."
+  fi
+
+  section "Bot"
+  branch=$(g rev-parse --abbrev-ref HEAD 2>/dev/null) || branch=""
+  kv "Version" "v$(bot_version) (commit $(git_commit)${branch:+, branch $branch})"
+  kv "Worker" "$(worker_heartbeat)"
+  kv "Database" "$(database_size)"
+  load_backups
+  if ((${#BACKUPS[@]} > 0)); then
+    kv "Backups" "${#BACKUPS[@]} (latest: $(basename -- "${BACKUPS[0]}"))"
+  else
+    kv "Backups" "none yet (V2hypeVpn -> Backup & Restore)"
+  fi
+  kv "Directory" "$DIR"
+  pause
+}
+
+# ----------------------------------------------------------------------------- 2) backup & restore
+#
+# Backups use the app's own tool (`python -m app.tools.backup`, files v2hypevpn-backup-*.tar.gz in
+# $DIR/backups = /app/backups in the containers), so CLI backups and backups made in the bot are
+# interchangeable. Old plain pg_dump files (*.sql.gz / *.sql) can still be restored.
+
+bot_running() {
+  local id
+  id=$(compose ps -q --status running bot 2>/dev/null) || id=""
+  [[ -n $id ]]
+}
+
+# backup_tool ARGS... - run the app's backup tool in the bot container (`exec` when the bot runs;
+# otherwise a one-off `run` after starting PostgreSQL and Redis).
+backup_tool() {
+  local out
+  require_docker
+  if bot_running; then
+    # `exec` bypasses the image entrypoint (which drops to the app user), so pick the user here:
+    # files written to the backups directory stay owned by the app user like the bot's own.
+    compose exec -T -u vipbot bot "${BACKUP_TOOL[@]}" "$@"
+  else
+    if ! out=$(compose up -d --wait postgres redis 2>&1); then
+      err "Could not start PostgreSQL and Redis:"
+      printf '%s\n' "$out" | indent >&2
+      return 1
+    fi
+    compose run --rm --no-deps -T bot "${BACKUP_TOOL[@]}" "$@"
+  fi
+}
+
+ensure_backup_dir() {
+  mkdir -p -- "$BACKUP_DIR"
+  chmod 750 -- "$BACKUP_DIR" 2>/dev/null || true
+  if [[ $EUID -eq 0 ]]; then
+    chown "$APP_UID:$APP_UID" -- "$BACKUP_DIR" 2>/dev/null || true
+  fi
+}
+
+# ----------------------------------------------------------------------------- import another bot's backup
+
+readonly -a IMPORT_TOOL=(python -m app.tools.import_bot)
+readonly PG17_IMAGE="mirror.gcr.io/library/postgres:17-alpine"
+
+# import_bot_tool ARGS... - run the import tool in the bot container (exec when running, else one-off run).
+import_bot_tool() {
+  require_docker
+  if bot_running; then
+    compose exec -T -u vipbot bot "${IMPORT_TOOL[@]}" "$@"
+  else
+    local out
+    if ! out=$(compose up -d --wait postgres redis 2>&1); then
+      err "Could not start PostgreSQL and Redis:"; printf '%s\n' "$out" | indent >&2; return 1
+    fi
+    compose run --rm --no-deps -T bot "${IMPORT_TOOL[@]}" "$@"
+  fi
+}
+
+# Convert a PostgreSQL custom dump to plain SQL with a PG17 client (the bot image has no pg client).
+# Uses a throwaway postgres:17 container so it works regardless of the host's installed pg version.
+convert_pg_dump() {  # convert_pg_dump <dump> <out.sql>
+  local dump=$1 out=$2 dir
+  dir=$(dirname -- "$dump")
+  if ! docker image inspect "$PG17_IMAGE" >/dev/null 2>&1; then
+    info "Fetching the PostgreSQL 17 tools (one-off, to read the dump) ..."
+    docker pull "$PG17_IMAGE" >/dev/null 2>&1 || { err "Could not fetch $PG17_IMAGE (check the internet connection)."; return 1; }
+  fi
+  docker run --rm -v "$dir":/w "$PG17_IMAGE" \
+    pg_restore --data-only --no-owner -f "/w/$(basename -- "$out")" "/w/$(basename -- "$dump")" 2>/dev/null
+}
+
+action_import_bot() {
+  local src=${1:-}
+  [[ -n $src ]] || die "Usage: V2hypeVpn import-bot <backup.tar.gz | .dump | .sql | .sqlite3>"
+  [[ -f $src ]] || die "File not found: $src"
+  require_docker
+  ensure_backup_dir
+  local work="$BACKUP_DIR/.botimport"
+  rm -rf -- "$work"; mkdir -p -- "$work"
+  # shellcheck disable=SC2064
+  trap "rm -rf -- '$work'" RETURN
+
+  info "Reading the backup ..."
+  case $src in
+    *.tar.gz | *.tgz) tar -xzf "$src" -C "$work" || die "Could not extract $src" ;;
+    *) cp -f -- "$src" "$work/" || die "Could not read $src" ;;
+  esac
+
+  # Pick the data file: a plain SQL / SQLite is used directly; a custom dump is converted first.
+  local data="" f
+  while IFS= read -r f; do data=$f; break; done < <(find "$work" -type f \( -name '*.sql' -o -name '*.sqlite3' -o -name '*.sqlite' -o -name '*.db' \) 2>/dev/null)
+  if [[ -z $data ]]; then
+    local dump=""
+    while IFS= read -r f; do dump=$f; break; done < <(find "$work" -type f -name '*.dump' 2>/dev/null)
+    [[ -z $dump ]] && while IFS= read -r f; do
+      case $(head -c 5 -- "$f" 2>/dev/null) in PGDMP) dump=$f; break;; esac
+    done < <(find "$work" -type f 2>/dev/null)
+    [[ -n $dump ]] || die "No database found inside the backup (expected a .sql, .sqlite3 or PostgreSQL .dump file)."
+    info "Converting the PostgreSQL dump to SQL ..."
+    data="$work/_import.sql"
+    convert_pg_dump "$dump" "$data" || die "Could not convert the dump. Make sure Docker can run $PG17_IMAGE."
+  fi
+  chmod -R a+rX -- "$work" 2>/dev/null || true
+
+  local rel="$CONTAINER_BACKUP_DIR/.botimport/$(basename -- "$data")"
+  info "Checking what would be imported (nothing is written yet) ..."
+  import_bot_tool "$rel" --dry-run || die "The backup could not be read (see the error above)."
+
+  if ! confirm "Import these users, balances and panels into this bot?" "Import now" "Cancel"; then
+    info "Import cancelled. Nothing was changed."
+    return 0
+  fi
+  import_bot_tool "$rel" || die "The import failed (see the error above)."
+  ok "Import finished. The imported configs appear under the users' services in the bot."
+}
+
+# tool_create [--send] - create a backup; sets LAST_BACKUP (host path) and LAST_BACKUP_NAME.
+tool_create() {
+  local out line size
+  LAST_BACKUP=""
+  LAST_BACKUP_NAME=""
+  ensure_backup_dir
+  out=$(mktemp)
+  info "Creating a backup (this can take a while for a big database) ..."
+  if ! backup_tool create --source cli "$@" | tee "$out" | sed '/^OK /d'; then
+    rm -f -- "$out"
+    err "Creating the backup failed. Check that the bot is installed correctly (V2hypeVpn -> System Status)."
+    return 1
+  fi
+  line=$(grep -E '^OK ' "$out" | tail -n 1) || line=""
+  rm -f -- "$out"
+  if [[ ! $line =~ ^OK[[:space:]]+(.+)[[:space:]]+([0-9]+)[[:space:]]*$ ]]; then
+    err "The backup tool did not report the new file."
+    return 1
+  fi
+  size=${BASH_REMATCH[2]}
+  LAST_BACKUP_NAME=$(basename -- "${BASH_REMATCH[1]}")
+  LAST_BACKUP="$BACKUP_DIR/$LAST_BACKUP_NAME"
+  ok "Backup created: $LAST_BACKUP ($(human_bytes "$size"))"
+}
+
+load_backups() {
+  local line
+  BACKUPS=()
+  if [[ ! -d $BACKUP_DIR ]]; then
+    return 0
+  fi
+  while IFS= read -r line; do
+    BACKUPS+=("${line#* }")
+  done < <(find "$BACKUP_DIR" -maxdepth 1 -type f ! -name '.*' \
+    \( -name '*.tar.gz' -o -name '*.sql.gz' -o -name '*.sql' \) -printf '%T@ %p\n' 2>/dev/null | sort -rn)
+}
+
+backup_kind() {
+  case $1 in
+    *.tar.gz) printf 'full backup\n' ;;
+    *) printf 'old SQL dump\n' ;;
+  esac
+}
+
+print_backups() {
+  local i f when
+  for i in "${!BACKUPS[@]}"; do
+    f=${BACKUPS[$i]}
+    when=$(date -r "$f" '+%Y-%m-%d %H:%M' 2>/dev/null) || when="?"
+    printf ' %2d) %-44s %10s  %s  %s\n' "$((i + 1))" "$(basename -- "$f")" \
+      "$(human_bytes "$(file_size "$f")")" "$when" "$(backup_kind "$f")"
+  done
+}
+
+# pick_backup_into VAR - choose a backup by number (VAR stays empty when cancelled).
+pick_backup_into() {
+  local __var=$1 pick
+  printf -v "$__var" '%s' ""
+  print_backups
+  read_line pick "Backup number (0 = back): "
+  pick=${pick//[[:space:]]/}
+  if [[ ! $pick =~ ^[0-9]{1,4}$ ]] || ((10#$pick > ${#BACKUPS[@]})); then
+    warn "Invalid option"
+    return 0
+  fi
+  pick=$((10#$pick))
+  if ((pick > 0)); then
+    printf -v "$__var" '%s' "${BACKUPS[$((pick - 1))]}"
+  fi
+}
+
+# dump_header_count FILE gz|plain - number of "PostgreSQL database dump" lines at the file start.
+dump_header_count() {
+  local count
+  if [[ $2 == gz ]]; then
+    count=$({ gzip -cd -- "$1" 2>/dev/null || true; } | head -c 65536 | grep -ac 'PostgreSQL database dump') || count=0
+  else
+    count=$(head -c 65536 -- "$1" 2>/dev/null | grep -ac 'PostgreSQL database dump') || count=0
+  fi
+  printf '%s\n' "${count:-0}"
+}
+
+valid_sql_dump() {
+  case $1 in
+    *.sql.gz) gzip -t -- "$1" 2>/dev/null && (($(dump_header_count "$1" gz) > 0)) ;;
+    *.sql) (($(dump_header_count "$1" plain) > 0)) ;;
+    *) return 1 ;;
+  esac
+}
+
+# inspect_backup FILE - 0 valid, 2 invalid, 1 could not check. Prints the summary.
+inspect_backup() {
+  local file=$1 name rc=0
+  name=$(basename -- "$file")
+  case $name in
+    *.tar.gz)
+      info "Checking $name ..."
+      backup_tool inspect "$CONTAINER_BACKUP_DIR/$name" || rc=$?
+      case $rc in
+        0) return 0 ;;
+        2) return 2 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *.sql.gz | *.sql)
+      if valid_sql_dump "$file"; then
+        info "$name is an old-style PostgreSQL dump ($(human_bytes "$(file_size "$file")"))."
+        return 0
+      fi
+      err "$name is not a readable PostgreSQL dump."
+      return 2
+      ;;
+  esac
+  err "$name is not a V2hypeVpn backup (expected .tar.gz, or .sql.gz / .sql for old dumps)."
+  return 2
+}
+
+# restore_core FILE - stop the bot, restore FILE (inside $BACKUP_DIR), start the bot again.
+restore_core() {
+  local file=$1 name restored=0 out
+  name=$(basename -- "$file")
+  info "Stopping the bot and the worker ..."
+  compose stop bot worker || warn "Could not stop the bot/worker containers."
+  info "Starting PostgreSQL and Redis ..."
+  if ! out=$(compose up -d --wait postgres redis 2>&1); then
+    err "Could not start PostgreSQL and Redis:"
+    printf '%s\n' "$out" | indent >&2
+  else
+    info "Restoring $name ..."
+    case $name in
+      *.tar.gz)
+        if compose run --rm --no-deps -T bot "${BACKUP_TOOL[@]}" restore "$CONTAINER_BACKUP_DIR/$name" --yes; then
+          restored=1
+        fi
+        ;;
+      *.sql.gz)
+        if gzip -cd -- "$file" | compose exec -T postgres psql -U "$(pg_user)" -d "$(pg_db)" \
+          -v ON_ERROR_STOP=1 --single-transaction -q >/dev/null; then
+          restored=1
+        fi
+        ;;
+      *.sql)
+        if compose exec -T postgres psql -U "$(pg_user)" -d "$(pg_db)" \
+          -v ON_ERROR_STOP=1 --single-transaction -q <"$file" >/dev/null; then
+          restored=1
+        fi
+        ;;
+    esac
+  fi
+  if ((restored == 1)); then
+    ok "The data was restored from $name."
+  else
+    err "The restore of $name failed (see the messages above)."
+  fi
+  info "Starting the bot and the worker (database migrations run first) ..."
+  if compose up -d bot worker; then
+    ok "The bot and the worker were started."
+  else
+    err "Could not start the bot/worker. Check: V2hypeVpn -> Live Logs."
+  fi
+  show_containers
+  ((restored == 1))
+}
+
+# restore_backup_file FILE - inspect, confirm, safety backup, restore.
+restore_backup_file() {
+  local file=$1 name rc=0
+  name=$(basename -- "$file")
+  inspect_backup "$file" || rc=$?
+  if ((rc == 2)); then
+    err "$name is not a valid backup; it cannot be restored."
+    return 1
+  elif ((rc != 0)); then
+    err "Could not check $name (is Docker running?)."
+    return 1
+  fi
+  warn "Restoring REPLACES ALL current data of the bot (users, balances, services, payments, settings)."
+  if ! confirm "Restore $name now?" "Yes, restore" "Cancel"; then
+    info "Restore cancelled. Nothing was changed."
+    return 0
+  fi
+  info "First, a safety backup of the current data is created."
+  if tool_create; then
+    info "Safety backup: $LAST_BACKUP_NAME (restore it the same way to undo this restore)."
+  elif ! confirm "The safety backup failed. Restore anyway?" "Yes, restore anyway" "Cancel"; then
+    info "Restore cancelled. Nothing was changed."
+    return 0
+  fi
+  restore_core "$file"
+}
+
+action_backup_create() {
+  tool_create || return 1
+}
+
+action_backup_send() {
+  tool_create --send || return 1
+}
+
+action_list_backups() {
+  load_backups
+  if ((${#BACKUPS[@]} == 0)); then
+    info "No backups found in $BACKUP_DIR."
+  else
+    printf '\nBackups in %s (newest first):\n' "$BACKUP_DIR"
+    print_backups
+  fi
+  pause
+}
+
+action_restore() {
+  local file
+  load_backups
+  if ((${#BACKUPS[@]} == 0)); then
+    info "No backups found in $BACKUP_DIR. Add one with: Import a backup file."
+    return 0
+  fi
+  printf '\nChoose the backup to restore (newest first):\n'
+  pick_backup_into file
+  if [[ -n $file ]]; then
+    restore_backup_file "$file"
+  fi
+}
+
+# safe_backup_name ORIGINAL - target name in $BACKUP_DIR: only [A-Za-z0-9._-]; full backups keep the
+# v2hypevpn-backup-YYYYmmdd-HHMMSS.tar.gz pattern the bot lists; never overwrites an existing file.
+safe_backup_name() {
+  local name=$1 ext base now n=1 candidate
+  name=${name##*/}
+  name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')
+  case $name in
+    *.tar.gz) ext=.tar.gz ;;
+    *.tgz)
+      name=${name%.tgz}.tar.gz
+      ext=.tar.gz
+      ;;
+    *.sql.gz) ext=.sql.gz ;;
+    *.sql) ext=.sql ;;
+    *) return 1 ;;
+  esac
+  if [[ $ext == .tar.gz ]]; then
+    if [[ $name =~ ^v2hypevpn-backup-[0-9]{8}-[0-9]{6}\.tar\.gz$ && ! -e $BACKUP_DIR/$name ]]; then
+      printf '%s\n' "$name"
+      return 0
+    fi
+    now=$(date -u +%s)
+    while true; do
+      candidate="v2hypevpn-backup-$(date -u -d "@$now" +%Y%m%d-%H%M%S).tar.gz"
+      if [[ ! -e $BACKUP_DIR/$candidate ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+      now=$((now + 1))
+    done
+  fi
+  base=${name%"$ext"}
+  base=${base#.}
+  candidate="${base:-backup}$ext"
+  if [[ -e $BACKUP_DIR/$candidate ]]; then
+    candidate="${base:-backup}-$(date +%Y%m%d-%H%M%S)$ext"
+    while [[ -e $BACKUP_DIR/$candidate ]]; do
+      n=$((n + 1))
+      candidate="${base:-backup}-$(date +%Y%m%d-%H%M%S)-$n$ext"
+    done
+  fi
+  printf '%s\n' "$candidate"
+}
+
+# sniff_backup_ext FILE - guess the extension of a file without a known one.
+sniff_backup_ext() {
+  local count
+  if gzip -t -- "$1" 2>/dev/null; then
+    count=$({ tar -tzf "$1" 2>/dev/null || true; } | grep -cx 'manifest.json') || count=0
+    if ((count > 0)); then
+      printf '.tar.gz\n'
+    elif (($(dump_header_count "$1" gz) > 0)); then
+      printf '.sql.gz\n'
+    else
+      return 1
+    fi
+  elif (($(dump_header_count "$1" plain) > 0)); then
+    printf '.sql\n'
+  else
+    return 1
+  fi
+}
+
+# finish_import TMP ORIGINAL_NAME - move a received file into $BACKUP_DIR under a safe name and check
+# it. 0: valid (IMPORTED set), 2: invalid (deleted), 1: could not be checked (kept).
+finish_import() {
+  local tmp=$1 original=$2 name dest ext rc=0
+  IMPORTED=""
+  if [[ ! -s $tmp ]]; then
+    rm -f -- "$tmp"
+    err "The file is empty."
+    return 2
+  fi
+  case $original in
+    *.tar.gz | *.tgz | *.sql.gz | *.sql) ;;
+    *)
+      if ext=$(sniff_backup_ext "$tmp"); then
+        original="${original%%.*}$ext"
+      else
+        rm -f -- "$tmp"
+        err "This file is not a V2hypeVpn backup (expected a .tar.gz backup, or a .sql.gz / .sql dump)."
+        return 2
+      fi
+      ;;
+  esac
+  name=$(safe_backup_name "$original")
+  dest="$BACKUP_DIR/$name"
+  mv -f -- "$tmp" "$dest"
+  chmod 600 -- "$dest"
+  if [[ $EUID -eq 0 ]]; then
+    chown "$APP_UID:$APP_UID" -- "$dest" 2>/dev/null || true
+  fi
+  ok "Imported as $dest ($(human_bytes "$(file_size "$dest")"))"
+  inspect_backup "$dest" || rc=$?
+  if ((rc == 2)); then
+    rm -f -- "$dest"
+    err "This is not a valid V2hypeVpn backup (reason above); the imported file was deleted."
+    return 2
+  elif ((rc != 0)); then
+    warn "Could not check the backup now (is Docker running?). The file was kept: $dest"
+    return 1
+  fi
+  IMPORTED=$dest
+}
+
+# import_path SOURCE - copy a file of this server into the backups directory.
+import_path() {
+  local src=$1 tmp real backups_real
+  if [[ ! -f $src || ! -r $src ]]; then
+    err "File not found or not readable: $src"
+    return 1
+  fi
+  ensure_backup_dir
+  real=$(readlink -f -- "$src")
+  backups_real=$(readlink -f -- "$BACKUP_DIR")
+  tmp=$(mktemp "$BACKUP_DIR/.import-XXXXXX")
+  if [[ $(dirname -- "$real") == "$backups_real" ]]; then
+    # Already in the backups directory (e.g. uploaded with scp): give it a safe name in place.
+    mv -f -- "$real" "$tmp"
+  elif ! cp -- "$src" "$tmp"; then
+    rm -f -- "$tmp"
+    err "Could not copy $src."
+    return 1
+  fi
+  finish_import "$tmp" "$(basename -- "$src")"
+}
+
+# import_url URL - download a backup (https:// or http://) into the backups directory.
+import_url() {
+  local url=$1 tmp original
+  local -a progress=(-sS)
+  if [[ ! $url =~ ^https?://[^[:space:]\"\\]+$ ]]; then
+    err "Invalid URL. It must start with https:// (or http://) and contain no spaces."
+    return 1
+  fi
+  ensure_backup_dir
+  original=${url%%[?#]*}
+  original=${original##*/}
+  tmp=$(mktemp "$BACKUP_DIR/.import-XXXXXX")
+  if [[ -t 2 ]]; then
+    progress=(--progress-bar)
+  fi
+  info "Downloading $url ..."
+  if ! printf 'url = "%s"\n' "$url" | curl -fL --connect-timeout 15 --max-time 3600 --retry 2 \
+    "${progress[@]}" -K - -o "$tmp"; then
+    rm -f -- "$tmp"
+    err "The download failed. Check the URL (it must be a direct download link)."
+    return 1
+  fi
+  ok "Downloaded $(human_bytes "$(file_size "$tmp")")."
+  finish_import "$tmp" "${original:-backup}"
+}
+
+action_import() {
+  local src rc=0
+  menu "Import a backup file" \
+    "1) File path on this server" \
+    "2) Download from URL" \
+    "0) Back"
+  case $CHOICE in
+    1)
+      info "Upload the file to the server first (for example with scp or SFTP)."
+      read_line src "Full path of the backup file (leave empty to cancel): "
+      trim_var src
+      if [[ -z $src ]]; then
+        info "Cancelled."
+        return 0
+      fi
+      import_path "$src" || rc=$?
+      ;;
+    2)
+      read_line src "Direct download URL (https://..., leave empty to cancel): "
+      trim_var src
+      if [[ -z $src ]]; then
+        info "Cancelled."
+        return 0
+      fi
+      import_url "$src" || rc=$?
+      ;;
+    0) return 0 ;;
+    *)
+      warn "Invalid option"
+      return 0
+      ;;
+  esac
+  if ((rc == 0)) && [[ -n $IMPORTED ]]; then
+    if confirm "The backup is valid. Restore it now?" "Restore it now" "Not now"; then
+      restore_backup_file "$IMPORTED"
+    else
+      info "Kept in $BACKUP_DIR; restore it later with: Backup & Restore -> Restore a backup."
+    fi
+  fi
+}
+
+menu_auto_backup() {
+  local value
+  while true; do
+    section "Automatic backups"
+    backup_tool auto || warn "Could not read the automatic backup settings (is Docker running?)."
+    menu "Automatic backups" \
+      "1) Enable" \
+      "2) Disable" \
+      "3) Interval (hours)" \
+      "4) Keep N files" \
+      "5) Send to Telegram on/off" \
+      "0) Back"
+    case $CHOICE in
+      1) backup_tool auto --enable || warn "Could not change the setting." ;;
+      2) backup_tool auto --disable || warn "Could not change the setting." ;;
+      3)
+        if read_number value "Back up every how many hours? (1-168): " 1 168; then
+          backup_tool auto --interval "$value" || warn "Could not change the setting."
+        fi
+        ;;
+      4)
+        if read_number value "How many backup files should be kept? (1-100): " 1 100; then
+          backup_tool auto --keep "$value" || warn "Could not change the setting."
+        fi
+        ;;
+      5)
+        menu "Send automatic backups to Telegram?" "1) On" "2) Off" "0) Back"
+        case $CHOICE in
+          1) backup_tool auto --send on || warn "Could not change the setting." ;;
+          2) backup_tool auto --send off || warn "Could not change the setting." ;;
+          0) ;;
+          *) warn "Invalid option" ;;
+        esac
+        ;;
+      0) return 0 ;;
+      *) warn "Invalid option" ;;
+    esac
+  done
+}
+
+action_prune_backups() {
+  local keep i count
+  local -a full=()
+  load_backups
+  for i in "${BACKUPS[@]}"; do
+    if [[ $i == *.tar.gz ]]; then
+      full+=("$i")
+    fi
+  done
+  count=${#full[@]}
+  if ((count == 0)); then
+    info "No full backups found in $BACKUP_DIR."
+    return 0
+  fi
+  printf '\nThere are %d full backup(s) in %s.\n' "$count" "$BACKUP_DIR"
+  if ! read_number keep "How many of the newest backups do you want to keep? (1-999, empty = back): " 1 999; then
+    return 0
+  fi
+  if ((keep >= count)); then
+    info "Nothing to delete: there are only $count backup(s)."
+    return 0
+  fi
+  if ! confirm "Delete the $((count - keep)) oldest backup(s) and keep the newest $keep?" "Yes, delete" "No"; then
+    info "Nothing was deleted."
+    return 0
+  fi
+  if backup_tool prune --keep "$keep"; then
+    ok "Old backups deleted; the newest $keep were kept."
+  else
+    err "Deleting the old backups failed."
+  fi
+}
+
+menu_backup() {
+  while true; do
+    menu "Backup & Restore" \
+      "1) Create backup now" \
+      "2) Create backup and send to Telegram" \
+      "3) List backups" \
+      "4) Restore a backup" \
+      "5) Import a backup file" \
+      "6) Automatic backups" \
+      "7) Delete old backups" \
+      "0) Back"
+    case $CHOICE in
+      1) action_backup_create || true ;;
+      2) action_backup_send || true ;;
+      3) action_list_backups ;;
+      4) action_restore || true ;;
+      5) action_import || true ;;
+      6) menu_auto_backup ;;
+      7) action_prune_backups || true ;;
+      0) return 0 ;;
+      *) warn "Invalid option" ;;
+    esac
+  done
+}
+
+# resolve_backup_arg ARG - host path of a backup given by name (in $BACKUP_DIR) or by path; files
+# outside the backups directory are imported first. Sets IMPORTED.
+resolve_backup_arg() {
+  local arg=$1 real backups_real
+  IMPORTED=""
+  if [[ $arg != */* && -f $BACKUP_DIR/$arg ]]; then
+    IMPORTED="$BACKUP_DIR/$arg"
+    return 0
+  fi
+  if [[ ! -f $arg ]]; then
+    die "Backup not found: $arg (give a file name from 'V2hypeVpn backup list' style output or a path)."
+  fi
+  real=$(readlink -f -- "$arg")
+  backups_real=$(readlink -f -- "$BACKUP_DIR" 2>/dev/null) || backups_real=""
+  if [[ -n $backups_real && $(dirname -- "$real") == "$backups_real" ]] &&
+    [[ $(basename -- "$real") =~ ^[A-Za-z0-9._-]+\.(tar\.gz|sql\.gz|sql)$ ]]; then
+    IMPORTED=$real
+    return 0
+  fi
+  info "Importing $arg into $BACKUP_DIR ..."
+  import_path "$arg" || exit 1
+}
+
+# ----------------------------------------------------------------------------- 3) update
+
+# wait_for_stack - wait until `migrate` exited 0 and `bot` + `worker` keep running.
+wait_for_stack() {
+  local timeout=${VIPBOT_WAIT_TIMEOUT:-120} interval=${VIPBOT_WAIT_INTERVAL:-3} waited=0 stable=0
+  local states migrate bot worker
+  info "Waiting for the bot and the worker to start (up to ${timeout}s) ..."
+  while ((waited <= timeout)); do
+    states=$(compose ps -a --format '{{.Service}} {{.State}} {{.ExitCode}}' 2>/dev/null) || states=""
+    migrate=$(awk '$1 == "migrate" { print $2, $3 }' <<<"$states")
+    bot=$(awk '$1 == "bot" { print $2 }' <<<"$states")
+    worker=$(awk '$1 == "worker" { print $2 }' <<<"$states")
+    if [[ $migrate == exited* && $migrate != "exited 0" ]]; then
+      err "The database migration failed ($migrate)."
+      return 1
+    fi
+    if [[ $bot =~ ^(restarting|exited|dead)$ || $worker =~ ^(restarting|exited|dead)$ ]]; then
+      err "The containers do not stay up (bot: ${bot:-missing}, worker: ${worker:-missing})."
+      return 1
+    fi
+    if [[ ($migrate == "exited 0" || -z $migrate) && $bot == running && $worker == running ]]; then
+      stable=$((stable + 1))
+      if ((stable >= 3)); then
+        ok "The bot and the worker are running."
+        return 0
+      fi
+    else
+      stable=0
+    fi
+    sleep "$interval"
+    waited=$((waited + (interval > 0 ? interval : 1)))
+  done
+  err "The bot and the worker did not start within ${timeout}s."
+  return 1
+}
+
+# deploy_stack - build the image and (re)start everything; 1 on failure (logs shown).
+DEPLOY_STARTED=0
+deploy_stack() {
+  DEPLOY_STARTED=0
+  info "Building the Docker image (this can take a few minutes) ..."
+  # No --pull on routine rebuilds: Docker still pulls any missing base image, but it does not
+  # re-download base images that are already present, so updates are much faster. Refresh the
+  # base images deliberately with: V2hypeVpn update --pull-base  (or `docker compose build --pull`).
+  if ! compose build ${PULL_BASE:+--pull}; then
+    err "The Docker build failed (see the output above)."
+    return 1
+  fi
+  info "Starting the containers (database migrations run first) ..."
+  DEPLOY_STARTED=1
+  if ! compose up -d --remove-orphans; then
+    err "Starting the containers failed."
+    show_failure_logs
+    return 1
+  fi
+  if ! wait_for_stack; then
+    show_failure_logs
+    return 1
+  fi
+}
+
+# rollback OLD_COMMIT MIGRATIONS_CHANGED PRE_UPDATE_BACKUP
+rollback() {
+  local old=$1 migrations_changed=$2 backup=$3
+  info "Rolling back to commit ${old:0:7} ..."
+  if ! g reset --hard --quiet "$old"; then
+    die "git reset failed; the code could not be rolled back."
+  fi
+  compose build || warn "The rebuild of the previous version failed."
+  compose up -d --remove-orphans || warn "Starting the previous version failed."
+  if [[ $migrations_changed == 1 && $DEPLOY_STARTED == 1 ]]; then
+    warn "The update changed the database structure, and its migrations may already have run."
+    if [[ -n $backup && -f $BACKUP_DIR/$backup ]]; then
+      if [[ $ASSUME_YES == 1 ]]; then
+        warn "If the bot misbehaves, restore the pre-update backup: V2hypeVpn restore $backup --yes"
+      elif confirm "Restore the pre-update backup $backup (data changes since the update started are lost)?" \
+        "Restore the pre-update backup" "No"; then
+        restore_core "$BACKUP_DIR/$backup" || true
+      fi
+    else
+      warn "No pre-update backup is available; check the bot carefully."
+    fi
+  fi
+  show_containers
+  ok "Rolled back to v$(bot_version) (commit $(git_commit))."
+}
+
+action_update() {
+  local current current_full branch upstream incoming dirty count new old_version backup=""
+  local migrations_changed=0
+  if [[ $(install_mode) == package ]]; then
+    package_update
+    return $?
+  fi
+  require_docker
+  if ! command -v git >/dev/null 2>&1; then
+    die "git is not installed (apt-get install git)."
+  fi
+  if ! g rev-parse --git-dir >/dev/null 2>&1; then
+    die "$DIR is not a git checkout; it cannot be updated automatically. Reinstall with install.sh."
+  fi
+  old_version=$(bot_version)
+  current_full=$(g rev-parse HEAD)
+  current=$(g rev-parse --short HEAD)
+  branch=$(g rev-parse --abbrev-ref HEAD)
+  info "Installed version: v$old_version (commit $current, branch $branch)"
+  info "Checking for updates ..."
+  if ! g fetch --prune origin; then
+    if switch_to_license_updates; then
+      package_update
+      return $?
+    fi
+    if [[ -z $(env_get GITHUB_TOKEN 2>/dev/null) ]]; then
+      die "Could not download updates (git fetch failed). If your GitHub repository is PRIVATE, add a token to .env: GITHUB_TOKEN=ghp_xxx (a classic/fine-grained token with repo read access), then run 'V2hypeVpn update' again. (Customers instead re-run the install command to update from the license server.)"
+    fi
+    die "Could not download updates. Check the server's internet connection and the GITHUB_TOKEN in .env, then try again."
+  fi
+  upstream=$(g rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || upstream=""
+  if [[ -z $upstream ]]; then
+    if g rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null; then
+      upstream="origin/$branch"
+    else
+      die "The branch '$branch' does not track a remote branch; it cannot be updated automatically."
+    fi
+  fi
+  incoming=$(g log --oneline --no-decorate "HEAD..$upstream") || incoming=""
+  if [[ -z $incoming ]]; then
+    ok "Already up to date (v$old_version, commit $current)."
+    if [[ $ASSUME_YES == 1 ]]; then
+      return 0
+    fi
+    menu "Nothing new to install." "1) Rebuild anyway" "0) Back"
+    if [[ $CHOICE == 1 ]]; then
+      if deploy_stack; then
+        docker image prune -f >/dev/null 2>&1 || true
+        ok "Rebuilt and restarted v$old_version."
+      fi
+    fi
+    return 0
+  fi
+  count=$(printf '%s\n' "$incoming" | wc -l)
+  info "${count//[[:space:]]/} new commit(s) on $upstream:"
+  printf '%s\n' "$incoming" | indent
+
+  dirty=$(g -c core.fileMode=false status --porcelain --untracked-files=no) || dirty=""
+  if [[ -n $dirty ]]; then
+    warn "Files of the bot were changed locally on this server:"
+    printf '%s\n' "$dirty" | indent
+    if [[ $ASSUME_YES == 1 ]]; then
+      CHOICE=1
+    else
+      menu "What should happen to the local changes?" \
+        "1) Stash and continue (keep them aside, restore later with git stash pop)" \
+        "2) Discard local changes" \
+        "0) Cancel"
+    fi
+    case $CHOICE in
+      1)
+        g -c user.name=V2hypeVpn -c user.email=v2hypevpn@localhost stash push --quiet \
+          -m "V2hypeVpn update $(date +%Y%m%d-%H%M%S)" || die "git stash failed."
+        ok "Local changes stashed (bring them back with: git -C $DIR stash pop)."
+        ;;
+      2)
+        g reset --hard --quiet HEAD || die "git reset failed."
+        ok "Local changes discarded."
+        ;;
+      *)
+        info "Update cancelled. Nothing was changed."
+        return 0
+        ;;
+    esac
+  fi
+
+  if ! confirm "Install the update now?" "Update now" "Cancel"; then
+    info "Update cancelled. Nothing was changed."
+    return 0
+  fi
+  ensure_seller_key
+
+  info "Creating a pre-update backup ..."
+  if tool_create; then
+    backup=$LAST_BACKUP_NAME
+  elif ! confirm "The backup failed. Continue the update without a backup?" "Yes, continue" "Cancel"; then
+    info "Update cancelled. Nothing was changed."
+    return 0
+  fi
+
+  info "Downloading the new code ..."
+  if ! g pull --ff-only "$(git_remote_of "$upstream")" "${upstream#*/}"; then
+    if g merge-base --is-ancestor HEAD "$upstream" 2>/dev/null; then
+      die "git pull failed. Try again later."
+    fi
+    warn "The local history has diverged from $upstream (commits were made on this server)."
+    if [[ $ASSUME_YES == 1 ]]; then
+      die "Run 'V2hypeVpn' -> Update Bot interactively to reset to $upstream."
+    fi
+    menu "How do you want to continue?" "1) Reset to $upstream (local commits are dropped)" "0) Cancel"
+    if [[ $CHOICE != 1 ]]; then
+      info "Update cancelled. The code was not changed."
+      return 0
+    fi
+    g reset --hard --quiet "$upstream" || die "git reset failed."
+  fi
+  new=$(g rev-parse --short HEAD)
+  ok "Code updated: $current -> $new"
+  if ! g diff --quiet "$current_full" HEAD -- migrations 2>/dev/null; then
+    migrations_changed=1
+  fi
+
+  if ! deploy_stack; then
+    err "The update to commit $new failed."
+    if [[ $ASSUME_YES == 1 ]] || confirm "Roll back to the previous version ($current)?" \
+      "Roll back to the previous version" "Keep the new version"; then
+      rollback "$current_full" "$migrations_changed" "$backup"
+    else
+      warn "The new version was kept. Check: V2hypeVpn -> Live Logs."
+    fi
+    return 1
+  fi
+
+  # The website is a separate image from the bot, so refresh it too when it is installed —
+  # otherwise site code/design changes would not appear after `V2hypeVpn update`.
+  if web_is_installed; then
+    web_refresh || warn "The bot updated, but the website image did not refresh. Run: V2hypeVpn web up"
+  fi
+
+  docker image prune -f >/dev/null 2>&1 || true
+  install_cli_link
+  show_containers
+  ok "V2hypeVpn updated: v$old_version ($current) -> v$(bot_version) ($new)"
+  if [[ $INTERACTIVE == 1 ]]; then
+    exit "$EXIT_REEXEC"
+  fi
+}
+
+git_remote_of() { # origin/main -> origin
+  printf '%s\n' "${1%%/*}"
+}
+
+# ----------------------------------------------------------------------------- 4) logs
+
+follow_logs() {
+  require_docker
+  info "Live logs${1:+ of $1} (last 200 lines). Press Ctrl+C to return to the menu."
+  trap ':' INT
+  (
+    trap - INT
+    compose logs -f --tail=200 "$@"
+  ) || true
+  trap - INT
+  printf '\n'
+}
+
+menu_logs() {
+  while true; do
+    menu "Live Logs" \
+      "1) Bot" \
+      "2) Worker" \
+      "3) All services" \
+      "4) PostgreSQL" \
+      "5) Redis" \
+      "6) Migrations" \
+      "0) Back"
+    case $CHOICE in
+      1) follow_logs bot ;;
+      2) follow_logs worker ;;
+      3) follow_logs ;;
+      4) follow_logs postgres ;;
+      5) follow_logs redis ;;
+      6) follow_logs migrate ;;
+      0) return 0 ;;
+      *) warn "Invalid option" ;;
+    esac
+  done
+}
+
+# ----------------------------------------------------------------------------- 5) settings
+
+apply_settings() {
+  info "Applying the change: recreating the bot and worker containers ..."
+  if compose up -d --force-recreate bot worker; then
+    ok "Done. The bot and the worker were restarted with the new settings."
+  else
+    err "Restarting the containers failed. Check: V2hypeVpn -> Live Logs -> Bot."
+  fi
+}
+
+set_bot_token() {
+  local current token rc=0
+  require_env_file
+  current=$(env_get BOT_TOKEN)
+  info "Current token: $(mask_token "$current")"
+  info "Create a bot or get its token from @BotFather in Telegram (/newbot, /token)."
+  read_line token "Enter the new bot token (leave empty to cancel): "
+  trim_var token
+  if [[ -z $token ]]; then
+    info "Cancelled. Nothing was changed."
+    return 0
+  fi
+  if ! valid_token "$token"; then
+    err "Invalid token format. A token looks like 123456789:AAH... (digits, a colon, then at least 30 letters, digits, _ or -)."
+    return 0
+  fi
+  if [[ $token == "$current" ]]; then
+    info "This is already the current token. Nothing was changed."
+    return 0
+  fi
+  info "Checking the token with Telegram ..."
+  tg_get_me "$token" || rc=$?
+  case $rc in
+    0) ok "Telegram accepted the token: @${TG_USERNAME:-unknown}" ;;
+    1)
+      warn "Telegram rejected this token: $TG_ERROR"
+      if ! confirm "Save it anyway?" "Yes, save" "No, cancel"; then
+        info "Cancelled. Nothing was changed."
+        return 0
+      fi
+      ;;
+    *) warn "Could not reach the Telegram API to verify the token ($TG_ERROR); saving it anyway." ;;
+  esac
+  save_setting BOT_TOKEN "$token"
+  apply_settings
+  info "Users of the old bot must open the new bot and press /start. All data (users, services) is kept."
+}
+
+set_admin_ids() {
+  local current raw ids
+  require_env_file
+  current=$(env_get ADMIN_IDS)
+  info "Current admin IDs: ${current:-(none)}"
+  info "Get your numeric ID from @userinfobot in Telegram. Separate several IDs with commas."
+  read_line raw "Enter the admin IDs (leave empty to cancel): "
+  trim_var raw
+  if [[ -z $raw ]]; then
+    info "Cancelled. Nothing was changed."
+    return 0
+  fi
+  if ! ids=$(normalize_ids "$raw"); then
+    err "Invalid admin IDs. Use numeric Telegram user IDs separated by commas, e.g. 123456789,987654321."
+    return 0
+  fi
+  if [[ $ids == "$current" ]]; then
+    info "These are already the current admin IDs. Nothing was changed."
+    return 0
+  fi
+  save_setting ADMIN_IDS "$ids"
+  apply_settings
+}
+
+openrouter_check() { # 0 valid, 1 rejected, 2 not reachable
+  http_request "https://openrouter.ai/api/v1/key" "header = \"Authorization: Bearer $1\"" --max-time 20
+  case $HTTP_CODE in
+    200) return 0 ;;
+    401 | 403) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+set_ai_key() {
+  local current key rc=0
+  require_env_file
+  current=$(env_get OPENROUTER_API_KEY)
+  if [[ -n $current ]]; then
+    info "Current key: $(mask_secret "$current") (AI support is enabled)"
+  else
+    info "No key is set (AI support is disabled)."
+  fi
+  info "Create a key at https://openrouter.ai/keys"
+  read_line key "Enter the OpenRouter API key (leave empty to disable AI support): "
+  trim_var key
+  if [[ -z $key ]]; then
+    if [[ -z $current ]]; then
+      info "AI support is already disabled. Nothing was changed."
+      return 0
+    fi
+    if ! confirm "Remove the key and disable AI support?" "Yes, disable AI support" "No, keep the key"; then
+      info "Nothing was changed."
+      return 0
+    fi
+    save_setting OPENROUTER_API_KEY ""
+    apply_settings
+    return 0
+  fi
+  if [[ ! $key =~ ^[A-Za-z0-9._:-]{16,200}$ ]]; then
+    err "Invalid key format. Paste the whole key, e.g. sk-or-v1-..."
+    return 0
+  fi
+  if [[ $key == "$current" ]]; then
+    info "This is already the current key. Nothing was changed."
+    return 0
+  fi
+  if [[ $key != sk-or-* ]]; then
+    warn "OpenRouter keys usually start with sk-or-."
+  fi
+  info "Checking the key with OpenRouter ..."
+  openrouter_check "$key" || rc=$?
+  case $rc in
+    0) ok "OpenRouter accepted the key." ;;
+    1)
+      warn "OpenRouter rejected this key (HTTP $HTTP_CODE)."
+      if ! confirm "Save it anyway?" "Yes, save" "No, cancel"; then
+        info "Cancelled. Nothing was changed."
+        return 0
+      fi
+      ;;
+    *) warn "Could not reach OpenRouter to verify the key; saving it anyway." ;;
+  esac
+  save_setting OPENROUTER_API_KEY "$key"
+  apply_settings
+}
+
+set_ai_model() {
+  local current model
+  require_env_file
+  current=$(env_get AI_MODEL openrouter/auto)
+  info "Current model: $current"
+  info "Examples: openrouter/auto (automatic choice), openai/gpt-4o-mini, google/gemini-2.5-flash,"
+  info "          anthropic/claude-sonnet-4.5. All models: https://openrouter.ai/models"
+  read_line model "Enter the model id (leave empty to cancel): "
+  trim_var model
+  if [[ -z $model ]]; then
+    info "Cancelled. Nothing was changed."
+    return 0
+  fi
+  if [[ ! $model =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._:@+/-]+$ ]]; then
+    err "Invalid model id. It looks like provider/model, e.g. openai/gpt-4o-mini."
+    return 0
+  fi
+  if [[ $model == "$current" ]]; then
+    info "This is already the current model. Nothing was changed."
+    return 0
+  fi
+  save_setting AI_MODEL "$model"
+  apply_settings
+}
+
+set_timezone() {
+  local current tz
+  require_env_file
+  current=$(env_get TIMEZONE Asia/Tehran)
+  info "Current timezone: $current"
+  read_line tz "Enter the timezone, e.g. Asia/Tehran, Europe/Berlin, UTC (leave empty to cancel): "
+  trim_var tz
+  if [[ -z $tz ]]; then
+    info "Cancelled. Nothing was changed."
+    return 0
+  fi
+  if ! valid_timezone "$tz"; then
+    err "Unknown timezone: $tz. Use an IANA name such as Asia/Tehran, Europe/Istanbul or UTC."
+    return 0
+  fi
+  if [[ $tz == "$current" ]]; then
+    info "This is already the current timezone. Nothing was changed."
+    return 0
+  fi
+  save_setting TIMEZONE "$tz"
+  apply_settings
+}
+
+set_signing_key() {
+  local key
+  require_env_file
+  cat <<EOF
+Creator signing key (only on the seller's own server).
+With this key the bot runs without a license and its admin panel gets the
+creator panel: issue bot license codes, sell them and make creator login
+tokens. Never put it on a customer's server and never share it.
+EOF
+  if [[ -n $(env_get LICENSE_SIGNING_KEY) ]]; then
+    info "A key is already set."
+  fi
+  read_line key "Paste the signing key (leave empty to cancel, '-' to remove it): "
+  trim_var key
+  if [[ -z $key ]]; then
+    info "Cancelled. Nothing was changed."
+    return 0
+  fi
+  if [[ $key == "-" ]]; then
+    save_setting LICENSE_SIGNING_KEY ""
+    apply_settings
+    return 0
+  fi
+  if [[ ! $key =~ ^[A-Za-z0-9_-]{43}=?$ ]]; then
+    err "Invalid key format: it is 43 characters of letters, digits, - and _."
+    return 0
+  fi
+  save_setting LICENSE_SIGNING_KEY "$key"
+  configure_license_server
+  apply_settings
+  info "If the bot logs 'LICENSE_SIGNING_KEY does not match', this is not the right key."
+}
+
+show_settings() {
+  local key value
+  require_env_file
+  section "Current settings ($ENV_FILE)"
+  kv "BOT_TOKEN" "$(mask_token "$(env_get BOT_TOKEN)")"
+  kv "ADMIN_IDS" "$(env_get ADMIN_IDS '(not set)')"
+  value=$(env_get OPENROUTER_API_KEY)
+  if [[ -n $value ]]; then
+    kv "AI key" "$(mask_secret "$value") (AI support enabled)"
+  else
+    kv "AI key" "(not set: AI support disabled)"
+  fi
+  kv "AI_MODEL" "$(env_get AI_MODEL openrouter/auto)"
+  kv "TIMEZONE" "$(env_get TIMEZONE Asia/Tehran)"
+  kv "LOG_LEVEL" "$(env_get LOG_LEVEL INFO)"
+  kv "Bot API URL" "$(env_get TELEGRAM_API_URL "(default: $DEFAULT_TG_API)")"
+  if [[ -n $(env_get LICENSE_SIGNING_KEY) ]]; then
+    kv "License" "seller's bot (signing key set)"
+  else
+    kv "License" "activated in Telegram (admin: /start)"
+  fi
+  kv "POSTGRES_DB" "$(pg_db)"
+  kv "POSTGRES_USER" "$(pg_user)"
+  for key in POSTGRES_PASSWORD REDIS_PASSWORD SECRET_KEY; do
+    kv "$key" "$(mask_secret "$(env_get "$key")")"
+  done
+  pause
+}
+
+menu_settings() {
+  while true; do
+    menu "Settings" \
+      "1) Change bot token" \
+      "2) Change admin IDs" \
+      "3) Change AI key (OpenRouter)" \
+      "4) Change AI model" \
+      "5) Change timezone" \
+      "6) Show current settings" \
+      "7) Creator signing key (seller only)" \
+      "8) License server address (seller only)" \
+      "0) Back"
+    case $CHOICE in
+      1) set_bot_token ;;
+      2) set_admin_ids ;;
+      3) set_ai_key ;;
+      4) set_ai_model ;;
+      5) set_timezone ;;
+      6) show_settings ;;
+      7) set_signing_key ;;
+      8)
+        require_env_file
+        configure_license_server
+        apply_settings
+        ;;
+      0) return 0 ;;
+      *) warn "Invalid option" ;;
+    esac
+  done
+}
+
+# ----------------------------------------------------------------------------- 6) uninstall
+
+remove_project_dir() {
+  local real
+  real=$(readlink -f -- "$DIR" 2>/dev/null) || real=$DIR
+  if [[ $real != /* || $real == / || $real == "${HOME:-/root}" || ! -f $real/docker-compose.yml ]]; then
+    err "Refusing to delete $real: it does not look like a V2hypeVpn directory."
+    return 1
+  fi
+  cd / || return 1
+  rm -rf -- "$real"
+}
+
+action_uninstall() {
+  local keep=0 f
+  require_docker
+  section "Uninstall V2hypeVpn"
+  cat <<EOF
+This permanently removes:
+  - all V2hypeVpn containers (bot, worker, migrate, postgres, redis)
+  - the Docker volumes with ALL data: the database (users, balances, services,
+    payments) and Redis
+  - the V2hypeVpn Docker image
+  - the project directory $DIR (code and the .env settings)
+  - the V2hypeVpn command ($BIN_DIR/V2hypeVpn)
+Docker itself is not removed.
+EOF
+  if ((ASSUME_YES != 1)); then
+    if ! confirm "Do you really want to uninstall V2hypeVpn?" "Yes, uninstall" "Cancel"; then
+      info "Uninstall cancelled. Nothing was changed."
+      return 0
+    fi
+  fi
+  if [[ -n ${KEEP_DATA+x} ]]; then
+    # The caller said what should happen to the data, so the question is skipped.
+    keep=$KEEP_DATA
+  else
+    while true; do
+      menu "What should happen to the backups?" \
+        "1) Keep backups (a final backup is created; all backups are moved to $KEEP_DIR)" \
+        "2) Delete backups" \
+        "0) Cancel"
+      case $CHOICE in
+        1)
+          keep=1
+          break
+          ;;
+        2)
+          keep=0
+          break
+          ;;
+        0)
+          info "Uninstall cancelled. Nothing was changed."
+          return 0
+          ;;
+        *) warn "Invalid option" ;;
+      esac
+    done
+  fi
+
+  if ((keep == 1)); then
+    if ! tool_create; then
+      if ! confirm "The final backup failed. Uninstall anyway?" "Yes, uninstall" "Cancel"; then
+        info "Uninstall cancelled. Nothing was changed."
+        return 0
+      fi
+    fi
+  fi
+
+  info "Removing the containers, volumes and images ..."
+  # With --keep-data the volumes survive, so a later install finds the old database
+  # and the customers in it. Without it, everything goes.
+  local down_args=(down --rmi local --remove-orphans)
+  [[ $keep == 1 ]] || down_args+=(-v)
+  if ! compose "${down_args[@]}"; then
+    die "Could not remove the containers. Nothing else was removed; check that Docker is running and try again."
+  fi
+  docker image rm "$IMAGE_NAME" >/dev/null 2>&1 || true
+
+  if ((keep == 1)) && [[ -d $BACKUP_DIR ]]; then
+    mkdir -p -- "$KEEP_DIR"
+    chmod 700 -- "$KEEP_DIR" 2>/dev/null || true
+    for f in "$BACKUP_DIR"/*; do
+      if [[ -f $f ]]; then
+        mv -f -- "$f" "$KEEP_DIR/"
+      fi
+    done
+    ok "Backups kept in $KEEP_DIR"
+  fi
+
+  rm -f -- "$BIN_DIR/V2hypeVpn" "$BIN_DIR/v2hypevpn" "$BIN_DIR/vipbot" "$BIN_DIR/kara" 2>/dev/null || true
+  remove_project_dir || die "The project directory was not removed."
+  ok "V2hypeVpn has been uninstalled."
+  if ((keep == 1)); then
+    info "Your backups are in $KEEP_DIR (reinstall, then: V2hypeVpn -> Backup & Restore -> Import)."
+  fi
+  exit "$EXIT_QUIT"
+}
+
+# ----------------------------------------------------------------------------- main
+
+# run_action FUNCTION - run a menu action in a subshell with errexit, so that a failure returns to
+# the menu instead of closing the CLI, and Ctrl+C stops only the action.
+run_action() {
+  local rc
+  trap - ERR
+  trap ':' INT
+  set +e
+  (
+    trap 'on_error $? $LINENO "$BASH_COMMAND"' ERR
+    set -e
+    "$@"
+  )
+  rc=$?
+  set -e
+  trap - INT
+  trap 'on_error $? $LINENO "$BASH_COMMAND"' ERR
+  case $rc in
+    "$EXIT_EOF" | "$EXIT_QUIT") exit 0 ;;
+    "$EXIT_REEXEC")
+      if [[ -f $DIR/scripts/V2hypeVpn ]]; then
+        info "Restarting V2hypeVpn with the updated version ..."
+        exec bash "$DIR/scripts/V2hypeVpn"
+      fi
+      ;;
+    130) printf '\n' && warn "Interrupted." ;;
+  esac
+  return 0
+}
+
+# action_restart - recreate the bot and worker containers (applies .env changes) and show the result.
+action_restart() {
+  require_docker
+  agent_setup >/dev/null 2>&1 || true  # lets the bot's troubleshooting restart services by itself
+  if ! spin "Restarting the bot and the worker" compose up -d --force-recreate bot worker; then
+    err "Restarting the containers failed. See: V2hypeVpn logs bot"
+    return 1
+  fi
+  local i
+  for i in $(seq 1 20); do
+    if bot_running; then
+      ok "The bot and the worker were restarted."
+      return 0
+    fi
+    sleep 1
+  done
+  warn "The bot container is not running yet. Check it with: V2hypeVpn logs bot"
+  return 1
+}
+
+# menu_line - a colored horizontal rule.
+menu_line() { printf '%s%s%s\n' "$C_CYAN" "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" "$C_RESET"; }
+
+main_menu() {
+  local choice
+  banner
+  while true; do
+    printf '\n'
+    menu_line
+    printf '%s ⚡ V2hypeVpn control panel (v%s)%s\n' "$C_TITLE" "$(bot_version)" "$C_RESET"
+    menu_line
+    menu_item "1) System Status"
+    menu_item "2) Backup & Restore"
+    menu_item "3) Update Bot"
+    menu_item "4) Live Logs"
+    menu_item "5) Settings"
+    menu_item "6) Restart Bot"
+    menu_item "7) Uninstall"
+    menu_item "0) Exit"
+    menu_line
+    read_line choice "$(prompt_text)"
+    case ${choice//[[:space:]]/} in
+      1) run_action action_status ;;
+      2) run_action menu_backup ;;
+      3) run_action action_update ;;
+      4) run_action menu_logs ;;
+      5) run_action menu_settings ;;
+      6) run_action action_restart ;;
+      7) run_action action_uninstall ;;
+      0)
+        printf '%sGoodbye. 👋%s\n' "$C_CYAN" "$C_RESET"
+        exit 0
+        ;;
+      *) warn "Invalid option" ;;
+    esac
+  done
+}
+
+# ----------------------------------------------------------------- website (V2hype Vpn)
+
+WEB_SERVICES=(web caddy caddy-dns cloudflared)
+
+# port_in_use PORT -- true when something is already listening on the host TCP PORT.
+port_in_use() {
+  local p=$1
+  if command -v ss >/dev/null 2>&1; then
+    [[ -n $(ss -ltnH "sport = :$p" 2>/dev/null) ]] && return 0
+    return 1
+  fi
+  if command -v netstat >/dev/null 2>&1; then
+    netstat -ltn 2>/dev/null | grep -qE "[:.]$p[[:space:]]" && return 0
+    return 1
+  fi
+  return 1  # cannot tell -> assume free
+}
+
+# web_compose [--profile ...] -- docker compose with the website overlay added.
+web_compose() {
+  local files=(-f "$DIR/docker-compose.yml")
+  [[ -f $DIR/docker-compose.license.yml ]] && files+=(-f "$DIR/docker-compose.license.yml")
+  [[ -f $DIR/docker-compose.override.yml ]] && files+=(-f "$DIR/docker-compose.override.yml")
+  files+=(-f "$DIR/docker-compose.web.yml")
+  local profiles=() mode
+  mode=$(env_get WEB_TLS_MODE none)
+  case $mode in
+    tls)
+      profiles=(--profile tls)
+      # Publish :80 only when it is free; otherwise Caddy binds :443 only and uses TLS-ALPN-01.
+      local http_port
+      http_port=$(env_get HTTP_PORT 80)
+      if ! port_in_use "$http_port"; then
+        files+=(-f "$DIR/docker-compose.web.caddy80.yml")
+      fi
+      ;;
+    tunnel) profiles=(--profile tunnel) ;;
+    dns)
+      # DNS-01 certificate on an alternate HTTPS port; works when 80/443 are busy.
+      profiles=(--profile dns)
+      files+=(-f "$DIR/docker-compose.web.dns.yml")
+      ;;
+    *) files+=(-f "$DIR/docker-compose.web.ports.yml") ;;  # plain mode: publish the port on the host
+  esac
+  docker compose --project-directory "$DIR" "${files[@]}" "${profiles[@]}" "$@"
+}
+
+# ----------------------------------------------------------------- certificate checks
+#
+# Caddy obtains the certificate itself, but nothing used to confirm that it succeeded: the site
+# came up, the command reported success, and a failed ACME challenge was only visible as "https
+# does not work" days later. These helpers answer the question directly — does this server hold a
+# publicly trusted certificate for the domain right now, and if not, why not.
+
+# web_public_ip -- this server's public IPv4, empty when it cannot be determined.
+web_public_ip() {
+  local ip url
+  for url in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
+    ip=$(curl -fsS --max-time 8 "$url" 2>/dev/null </dev/null | tr -d '[:space:]') || ip=""
+    if [[ $ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      printf '%s\n' "$ip"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# web_dns_ips DOMAIN -- the domain's A records, one per line.
+web_dns_ips() {
+  local domain=$1
+  if command -v getent >/dev/null 2>&1; then
+    getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u
+    return 0
+  fi
+  if command -v dig >/dev/null 2>&1; then
+    dig +short A "$domain" 2>/dev/null | grep -E '^[0-9.]+$' | sort -u
+    return 0
+  fi
+  if command -v nslookup >/dev/null 2>&1; then
+    nslookup "$domain" 2>/dev/null | awk '/^Address: /{print $2}' | sort -u
+    return 0
+  fi
+  return 1
+}
+
+# web_cert_state DOMAIN -- "STATE|ISSUER|EXPIRY".
+#
+# STATE is: ok (a publicly trusted certificate), internal (Caddy's own self-signed one, which means
+# ACME has not succeeded), or none (no certificate / the handshake failed). The handshake goes to
+# 127.0.0.1 with the domain as SNI, so it tests what Caddy actually holds without depending on the
+# DNS or on the firewall letting us back in to our own address.
+# cert_names PEM -- the DNS names a certificate is valid for (Subject CN + SAN DNS entries),
+# one per line, lowercased. Portable across openssl versions (reads the text dump).
+cert_names() {
+  local pem=$1
+  {
+    printf '%s\n' "$pem" | openssl x509 -noout -subject 2>/dev/null \
+      | grep -oiE 'CN *= *[^,/]+' | sed 's/.*= *//'
+    printf '%s\n' "$pem" | openssl x509 -noout -text 2>/dev/null \
+      | grep -oE 'DNS:[^,]+' | sed 's/DNS://'
+  } | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | sort -u
+}
+
+# cert_covers_domain PEM DOMAIN -- true when the certificate is valid for DOMAIN, honouring a
+# single-label wildcard (*.example.com covers sub.example.com).
+cert_covers_domain() {
+  local pem=$1 domain=$2 name base head rest
+  domain=$(printf '%s' "$domain" | tr 'A-Z' 'a-z')
+  while IFS= read -r name; do
+    [[ $name == "$domain" ]] && return 0
+    if [[ $name == \*.* ]]; then
+      base=${name#\*.}; head=${domain%%.*}; rest=${domain#*.}
+      [[ -n $head && $rest == "$base" ]] && return 0
+    fi
+  done < <(cert_names "$pem")
+  return 1
+}
+
+web_cert_state() {
+  local domain=$1 port issuer expiry text pem mode
+  mode=$(env_get WEB_TLS_MODE none)
+  if [[ $mode == dns ]]; then
+    port=$(env_get HTTPS_ALT_PORT 2083)
+  else
+    port=$(env_get HTTPS_PORT 443)
+  fi
+  command -v openssl >/dev/null 2>&1 || { printf 'unknown||\n'; return 0; }
+  pem=$(printf '' | timeout 15 openssl s_client -connect "127.0.0.1:$port" -servername "$domain" 2>/dev/null \
+    | openssl x509 2>/dev/null) || pem=""
+  [[ -n $pem ]] || { printf 'none||\n'; return 0; }
+  text=$(printf '%s\n' "$pem" | openssl x509 -noout -issuer -enddate 2>/dev/null)
+  issuer=$(printf '%s\n' "$text" | sed -n 's/^issuer=//p' | sed 's/.*CN *= *//; s/,.*//' | head -n1)
+  expiry=$(printf '%s\n' "$text" | sed -n 's/^notAfter=//p' | head -n1)
+  # Caddy issues from its own local authority when it cannot get a real one; that certificate is
+  # not trusted by any browser, so it must never be reported as working (checked first: an internal
+  # cert is untrusted even when it does cover the domain).
+  if printf '%s' "$issuer" | grep -qi "caddy local"; then
+    printf 'internal|%s|%s\n' "$issuer" "$expiry"
+    return 0
+  fi
+  # The certificate served on this port must actually be for OUR domain. When another program
+  # (e.g. an existing x-ui / control panel) already owns :$port it presents its own certificate for
+  # a different domain; that is a real cert from a real CA, so checking only the issuer would wrongly
+  # pass. Verify the domain is covered before reporting success.
+  if ! cert_covers_domain "$pem" "$domain"; then
+    printf 'foreign|%s|%s\n' "$issuer" "$expiry"
+    return 0
+  fi
+  printf 'ok|%s|%s\n' "$issuer" "$expiry"
+}
+
+# web_cert_error -- the last ACME failure Caddy logged, as one line (empty when there is none).
+web_cert_error() {
+  local logs
+  logs=$(web_compose logs --tail=400 caddy 2>/dev/null) || return 0
+  printf '%s\n' "$logs" \
+    | grep -iE "could not get certificate|obtain certificate|challenge failed|no solvers|urn:ietf:params:acme|too many (certificates|failed)|timeout|connection refused" \
+    | tail -n1 \
+    | sed 's/\x1b\[[0-9;]*m//g' \
+    | cut -c1-300
+}
+
+# web_preflight DOMAIN -- what can be checked before asking for a certificate. Prints findings and
+# returns 1 when something will certainly stop the challenge.
+web_preflight() {
+  local domain=$1 public dns fatal=0
+  public=$(web_public_ip) || public=""
+  dns=$(web_dns_ips "$domain" | tr '\n' ' ' | sed 's/ $//')
+  if [[ -z $dns ]]; then
+    err "$domain does not resolve to any IP address yet."
+    warn "Create an A record for $domain pointing to this server${public:+ ($public)}, wait a few minutes, then try again."
+    fatal=1
+  elif [[ -n $public ]] && ! printf '%s\n' "$dns" | tr ' ' '\n' | grep -qx "$public"; then
+    err "$domain points to $dns, but this server is $public."
+    warn "Let's Encrypt checks the domain from the internet, so the certificate cannot be issued until the A record points here."
+    warn "If the domain is behind Cloudflare's proxy (orange cloud), turn the proxy off or use: V2hypeVpn web cf $domain"
+    fatal=1
+  else
+    ok "DNS: $domain -> $dns${public:+ (this server)}"
+  fi
+  local https_port
+  https_port=$(env_get HTTPS_PORT 443)
+  if port_in_use "$https_port" && ! web_compose ps caddy 2>/dev/null | grep -q caddy; then
+    err "Port $https_port is already used by another program, so the certificate server cannot start."
+    fatal=1
+  fi
+  if port_in_use "$(env_get HTTP_PORT 80)" && ! web_compose ps caddy 2>/dev/null | grep -q caddy; then
+    info "Port 80 is busy; the certificate will be obtained over port 443 instead (that works too)."
+  fi
+  return $fatal
+}
+
+# web_cert_wait DOMAIN [SECONDS] -- wait for the certificate, then report plainly what happened.
+# Returns 0 only when a publicly trusted certificate is in place.
+web_cert_wait() {
+  local domain=$1 limit=${2:-120} waited=0 state issuer expiry line reason
+  info "Waiting for the certificate for $domain (up to ${limit}s) ..."
+  while :; do
+    IFS='|' read -r state issuer expiry <<<"$(web_cert_state "$domain")"
+    [[ $state == ok ]] && break
+    (( waited >= limit )) && break
+    sleep 5
+    waited=$((waited + 5))
+  done
+  case $state in
+    ok)
+      ok "Certificate active for $domain."
+      info "Issued by: ${issuer:-unknown}   valid until: ${expiry:-unknown}"
+      info "The site is now reachable at https://$domain"
+      return 0
+      ;;
+    foreign)
+      local https_port; https_port=$(env_get HTTPS_PORT 443)
+      err "Port $https_port on this server is already used by another program (its certificate is for a different domain, not $domain)."
+      warn "Another panel or web server — for example an x-ui / 3x-ui panel — is answering on https, so your site's certificate cannot be installed and visitors see that other program instead."
+      warn "Fix it one of these ways:"
+      warn "  1. Free port $https_port (stop/move the other panel), then run: V2hypeVpn web domain $domain"
+      warn "  2. Keep the site on a different HTTPS port:                 V2hypeVpn web port <port>"
+      warn "  3. Use the portless Cloudflare tunnel (no ports needed):   V2hypeVpn web tunnel <cloudflared-token>"
+      return 1
+      ;;
+    internal)
+      err "No public certificate for $domain: the server is serving its own temporary one, which browsers do not trust."
+      ;;
+    unknown)
+      warn "Could not check the certificate on this server (openssl is not installed)."
+      warn "Open https://$domain in a browser to confirm."
+      return 0
+      ;;
+    *)
+      err "No certificate was issued for $domain within ${limit}s."
+      ;;
+  esac
+  reason=$(web_cert_error)
+  [[ -n $reason ]] && warn "Caddy says: $reason"
+  warn "The usual causes are, in order:"
+  warn "  1. $domain does not point to this server (check the A record)"
+  warn "  2. ports 80 and 443 are blocked by a firewall or the hosting provider"
+  warn "  3. the domain is behind Cloudflare's proxy — turn it off, or use: V2hypeVpn web cf $domain"
+  warn "Full log: V2hypeVpn web logs caddy"
+  return 1
+}
+
+# web_cert_report DOMAIN -- one line for the bot's screen, whatever the state.
+web_cert_report() {
+  local domain=$1 state issuer expiry reason
+  IFS='|' read -r state issuer expiry <<<"$(web_cert_state "$domain")"
+  case $state in
+    ok) printf 'cert=ok issuer=%s until=%s\n' "${issuer:-?}" "${expiry:-?}" ;;
+    foreign) printf 'cert=foreign issuer=%s\n' "${issuer:-?}" ;;
+    internal) printf 'cert=internal reason=%s\n' "$(web_cert_error)" ;;
+    unknown) printf 'cert=unknown\n' ;;
+    *) printf 'cert=none reason=%s\n' "$(web_cert_error)" ;;
+  esac
+}
+
+web_url() {
+  local url
+  url=$(env_get SITE_URL "")
+  if [[ -n $url ]]; then
+    printf '%s\n' "$url"
+    return
+  fi
+  local domain port
+  domain=$(env_get SITE_DOMAIN "")
+  port=$(env_get WEB_PORT 8080)
+  if [[ -n $domain ]]; then
+    printf 'https://%s\n' "$domain"
+  else
+    local ip
+    ip=$(curl -fsS --max-time 8 https://api.ipify.org 2>/dev/null </dev/null) || ip=""
+    printf 'http://%s:%s\n' "${ip:-SERVER-IP}" "$port"
+  fi
+}
+
+# True when the website has been installed on this server (a web container exists,
+# running or stopped, or a TLS mode was chosen). Used so `V2hypeVpn update` can refresh it too.
+web_is_installed() {
+  [[ -n $(env_get WEB_TLS_MODE "") ]] && return 0
+  [[ -n $(web_compose ps -aq web 2>/dev/null) ]] && return 0
+  return 1
+}
+
+# A container from an older version of this project can keep the host port busy,
+# and then the new one cannot bind it. Only the containers of THIS project that
+# are no longer in the compose file are removed — the running bot, worker and
+# database are never touched.
+remove_orphan_containers() {
+  local known name service
+  known=$(web_compose config --services 2>/dev/null | tr '\n' ' ')
+  [[ -n $known ]] || return 0
+  while read -r name; do
+    [[ -n $name ]] || continue
+    service=$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.service" }}' \
+      "$name" 2>/dev/null) || continue
+    [[ -n $service ]] || continue
+    case " $known " in
+      *" $service "*) continue ;;
+    esac
+    info "Removing an old container that is no longer part of the setup: $name"
+    docker rm --force "$name" >/dev/null 2>&1 || true
+  done <<<"$(docker ps --all --filter 'label=com.docker.compose.project=v2hypevpn' \
+    --format '{{.Names}}' 2>/dev/null)"
+}
+
+# Rebuild and restart the website image, without touching the bot stack. Used by `V2hypeVpn update`
+# so site code/design changes actually take effect (the website is a separate image from the bot).
+web_refresh() {
+  require_docker
+  info "Rebuilding the website image so the new site changes take effect ..."
+  remove_orphan_containers
+  if ! web_compose build web; then
+    warn "The website image could not be rebuilt. Rebuild it later with: V2hypeVpn web up"
+    return 1
+  fi
+  if ! web_compose up -d web; then
+    warn "The website container did not restart. Start it later with: V2hypeVpn web up"
+    local port
+    port=$(env_get WEB_PORT 8080)
+    if port_in_use "$port"; then
+      warn "Port $port is already in use by another program on this server."
+      warn "Find it with: ss -ltnp | grep $port"
+      warn "Free the port, or choose another one with: V2hypeVpn web port <number>"
+    fi
+    return 1
+  fi
+  local mode
+  mode=$(env_get WEB_TLS_MODE none)
+  case $mode in
+    tls) web_compose up -d caddy >/dev/null 2>&1 || true ;;
+    tunnel) web_compose up -d cloudflared >/dev/null 2>&1 || true ;;
+  esac
+  ok "Website refreshed. Address: $(web_url)"
+  return 0
+}
+
+web_up() {
+  require_docker
+  remove_orphan_containers
+  info "Building the website image (first time can take a couple of minutes)..."
+  web_compose build web || die "Could not build the website image."
+  if ! web_compose up -d web; then
+    local port
+    port=$(env_get WEB_PORT 8080)
+    err "Could not start the website."
+    if [[ $(env_get WEB_TLS_MODE none) == none ]]; then
+      warn "Port $port may already be in use. Pick a free port and try again:"
+      warn "  V2hypeVpn web port <number> && V2hypeVpn web up"
+      warn "Or use a domain (no host port needed): V2hypeVpn web domain <domain>"
+    fi
+    return 1
+  fi
+  local mode
+  mode=$(env_get WEB_TLS_MODE none)
+  case $mode in
+    tls)
+      local https_port
+      https_port=$(env_get HTTPS_PORT 443)
+      if port_in_use "$https_port" && ! web_compose ps caddy 2>/dev/null | grep -q caddy; then
+        err "Port $https_port (HTTPS) is already in use (e.g. by a VPN panel), so standard HTTPS cannot start."
+        warn "Two ways to still get a valid certificate without freeing the port:"
+        warn "  • DNS-01 (Let's Encrypt via Cloudflare DNS, serves on another port):"
+        warn "      V2hypeVpn web dns <domain> <cloudflare-api-token> [port]"
+        warn "  • Cloudflare tunnel (no open ports at all):"
+        warn "      V2hypeVpn web cf <domain> [api-token]"
+        return 1
+      fi
+      if port_in_use "$(env_get HTTP_PORT 80)"; then
+        info "Port 80 is busy; Caddy will obtain the certificate over TLS-ALPN on 443 (that is fine)."
+      fi
+      if ! web_compose up -d caddy; then
+        warn "Caddy (HTTPS) did not start. Check: V2hypeVpn web logs caddy"
+        return 1
+      fi
+      # Starting Caddy is not the same as having a certificate. Say which one actually happened,
+      # so a failed challenge is reported now instead of being discovered as "https is broken".
+      local site_domain
+      site_domain=$(env_get SITE_DOMAIN "")
+      if [[ -n $site_domain ]]; then
+        if ! web_cert_wait "$site_domain" 150; then
+          warn "The website is running, but over HTTP only until the certificate is issued."
+          return 1
+        fi
+      fi
+      ;;
+    tunnel) web_compose up -d cloudflared || warn "Cloudflare tunnel did not start." ;;
+    dns)
+      local cf_token; cf_token=$(env_get CF_API_TOKEN "")
+      if [[ -z $cf_token ]]; then
+        err "No Cloudflare API token set. Run: V2hypeVpn web dns <domain> <token> [port]"
+        return 1
+      fi
+      info "Building the DNS-capable certificate server (first time can take a couple of minutes)..."
+      web_compose build caddy-dns || { warn "Could not build the DNS certificate server."; return 1; }
+      if ! web_compose up -d caddy-dns; then
+        warn "The DNS certificate server did not start. Check: V2hypeVpn web logs caddy-dns"
+        return 1
+      fi
+      local dns_domain; dns_domain=$(env_get SITE_DOMAIN "")
+      if [[ -n $dns_domain ]] && ! web_cert_wait "$dns_domain" 150; then
+        warn "The website is running, but the certificate is not in place yet."
+        return 1
+      fi
+      ;;
+  esac
+  ok "Website is up. Address: $(web_url)"
+  info "Manage it from the bot: admin panel -> Website."
+}
+
+web_down() {
+  require_docker
+  # Stop only the website services; the bot stack keeps running.
+  web_compose stop "${WEB_SERVICES[@]}" 2>/dev/null || true
+  web_compose rm -f "${WEB_SERVICES[@]}" 2>/dev/null || true
+  ok "Website stopped (the bot keeps running)."
+}
+
+web_status() {
+  require_docker
+  web_compose ps web caddy cloudflared 2>/dev/null || true
+  info ""
+  info "Address: $(web_url)"
+  info "TLS mode: $(env_get WEB_TLS_MODE none)   port: $(env_get WEB_PORT 8080)"
+  local mode domain state issuer expiry
+  mode=$(env_get WEB_TLS_MODE none)
+  domain=$(env_get SITE_DOMAIN "")
+  if [[ $mode == tls && -n $domain ]]; then
+    IFS='|' read -r state issuer expiry <<<"$(web_cert_state "$domain")"
+    case $state in
+      ok) ok "Certificate: active for $domain (issued by ${issuer:-?}, valid until ${expiry:-?})" ;;
+      internal) err "Certificate: NOT issued — serving a temporary self-signed one browsers reject." ;;
+      unknown) info "Certificate: cannot be checked here (openssl is not installed)." ;;
+      *) err "Certificate: none. https://$domain will not open." ;;
+    esac
+    if [[ $state != ok && $state != unknown ]]; then
+      local reason
+      reason=$(web_cert_error)
+      [[ -n $reason ]] && warn "Caddy says: $reason"
+      warn "Diagnose with: V2hypeVpn web cert"
+    fi
+  fi
+}
+
+# web_cert -- the full certificate check on demand: DNS, ports, the certificate itself.
+web_cert() {
+  require_docker
+  local mode domain
+  mode=$(env_get WEB_TLS_MODE none)
+  domain=$(env_get SITE_DOMAIN "")
+  if [[ $mode == tunnel ]]; then
+    ok "This site runs through a Cloudflare tunnel; Cloudflare provides the certificate, so there is none to check here."
+    return 0
+  fi
+  if [[ $mode != tls || -z $domain ]]; then
+    info "No domain is set, so there is no certificate to check."
+    info "Set one with: V2hypeVpn web domain <your-domain>"
+    return 0
+  fi
+  web_preflight "$domain" || true
+  web_cert_wait "$domain" 0   # report the state as it is now, without waiting
+}
+
+web_set_domain() {
+  local domain=${1:-} email=${2:-}
+  [[ -n $domain ]] || die "Usage: V2hypeVpn web domain <domain> [acme-email]"
+  domain=${domain#http://}
+  domain=${domain#https://}
+  domain=${domain%%/*}
+  env_set SITE_DOMAIN "$domain" || die "Could not write SITE_DOMAIN to .env"
+  env_set SITE_URL "https://$domain" || true
+  env_set WEB_TLS_MODE tls || true
+  [[ -n $email ]] && env_set ACME_EMAIL "$email"
+  ok "Domain set to $domain (HTTPS via automatic certificate)."
+  # The A record is what fails most often, and it fails silently inside the ACME challenge, so it
+  # is worth saying now rather than after a two-minute wait.
+  web_preflight "$domain" || warn "Fix the above first, otherwise the certificate cannot be issued."
+  info "The certificate is obtained automatically; if port 80 is busy it is issued over port 443 instead."
+}
+
+# web_set_dns DOMAIN CF_API_TOKEN [PORT] -- HTTPS via the DNS-01 challenge, for a server whose 80/443
+# are busy. Caddy proves ownership through Cloudflare DNS (no ports) and serves on PORT (default 2083,
+# a Cloudflare HTTPS port). Behind Cloudflare's proxy the public still reaches it on 443.
+web_set_dns() {
+  local domain=${1:-} token=${2:-} port=${3:-2083}
+  [[ -n $domain ]] || die "Usage: V2hypeVpn web dns <domain> <cloudflare-api-token> [port]"
+  [[ -n $token ]] || die "A Cloudflare API token (DNS edit permission for the domain) is required."
+  [[ $port =~ ^[0-9]{2,5}$ ]] || die "Port must be a number (try 2083, 2053, 2087, 2096, 8443, or 443)."
+  domain=${domain#http://}; domain=${domain#https://}; domain=${domain%%/*}
+  env_set SITE_DOMAIN "$domain" || die "Could not write SITE_DOMAIN to .env"
+  env_set CF_API_TOKEN "$token" || die "Could not write CF_API_TOKEN to .env"
+  env_set HTTPS_ALT_PORT "$port" || true
+  env_set SITE_URL "https://$domain$([[ $port == 443 ]] || printf ':%s' "$port")" || true
+  env_set WEB_TLS_MODE dns || true
+  ok "Domain set to $domain (HTTPS via DNS-01 on port $port — works even when 80/443 are busy)."
+  info "Point $domain at this server. For a public :443, put it behind Cloudflare's proxy with"
+  info "port $port as the origin, or open port $port and use https://$domain:$port directly."
+  info "Then run: V2hypeVpn web up"
+}
+
+web_set_tunnel() {
+  local token=${1:-}
+  [[ -n $token ]] || die "Usage: V2hypeVpn web tunnel <cloudflare-tunnel-token>"
+  env_set CF_TUNNEL_TOKEN "$token" || die "Could not write CF_TUNNEL_TOKEN to .env"
+  env_set WEB_TLS_MODE tunnel || true
+  ok "Cloudflare tunnel configured (no open ports, no local certificate)."
+  info "Set the tunnel's public hostname in the Cloudflare dashboard, then run: V2hypeVpn web up"
+  info "Also set the site address: V2hypeVpn web url https://your-domain"
+}
+
+# cf_api METHOD PATH [json] -- call the Cloudflare API v4 with the stored API token.
+cf_api() {
+  local method=$1 path=$2 data=${3:-} token
+  token=$(env_get CLOUDFLARE_API_TOKEN "")
+  local args=(-sS --max-time 30 -X "$method" "https://api.cloudflare.com/client/v4$path"
+    -H "Authorization: Bearer $token" -H "Content-Type: application/json")
+  [[ -n $data ]] && args+=(--data "$data")
+  curl "${args[@]}" 2>/dev/null
+}
+
+# web_set_cf DOMAIN [API_TOKEN] -- fully automatic Cloudflare tunnel: create the tunnel, set its ingress to
+# the website, create the DNS record and switch the site to tunnel mode. No open ports, no dashboard steps.
+web_set_cf() {
+  local domain=${1:-} token=${2:-}
+  [[ -n $domain ]] || die "Usage: V2hypeVpn web cf <domain> [api-token]"
+  domain=${domain#http://}
+  domain=${domain#https://}
+  domain=${domain%%/*}
+  # trim spaces/quotes a copy-paste may add around the token
+  token=${token#"${token%%[![:space:]]*}"}
+  token=${token%"${token##*[![:space:]]}"}
+  token=${token#\"}; token=${token%\"}
+  [[ -n $token ]] && env_set CLOUDFLARE_API_TOKEN "$token"
+  token=$(env_get CLOUDFLARE_API_TOKEN "")
+  [[ -n $token ]] || die "A Cloudflare API token is required (permissions: Account > Cloudflare Tunnel: Edit, and Zone > DNS: Edit)."
+  if ! command -v jq >/dev/null 2>&1; then
+    info "Installing jq (needed to talk to the Cloudflare API)..."
+    apt-get update -y >/dev/null 2>&1 && apt-get install -y jq >/dev/null 2>&1 || true
+  fi
+  command -v jq >/dev/null 2>&1 || die "jq is required. Install it with: apt-get install -y jq"
+
+  info "Verifying the Cloudflare token..."
+  local vresp verr
+  vresp=$(cf_api GET /user/tokens/verify)
+  if ! printf '%s' "$vresp" | jq -e '.success == true' >/dev/null 2>&1; then
+    verr=$(printf '%s' "$vresp" | jq -r '.errors[0].message // empty' 2>/dev/null)
+    # A token scoped only to a zone/account cannot read /user; don't fail on that - the zone lookup below
+    # is the real check. Only hard-fail on an explicit "invalid token" (code 1000).
+    if printf '%s' "$vresp" | jq -e '(.errors // [])[] | select(.code == 1000)' >/dev/null 2>&1; then
+      die "The Cloudflare API token is invalid or revoked. Create a new token (Account: Cloudflare Tunnel = Edit, Zone: DNS = Edit)."
+    fi
+    [[ -n $verr ]] && warn "Token self-check said: $verr (continuing)."
+  fi
+
+  info "Finding the Cloudflare zone for $domain..."
+  local probe=$domain zone_id="" zone_name="" acct_id="" resp last=""
+  while [[ $probe == *.* ]]; do
+    resp=$(cf_api GET "/zones?name=$probe")
+    zone_id=$(printf '%s' "$resp" | jq -r '.result[0].id // empty')
+    if [[ -n $zone_id ]]; then
+      zone_name=$probe
+      acct_id=$(printf '%s' "$resp" | jq -r '.result[0].account.id // empty')
+      break
+    fi
+    last=$(printf '%s' "$resp" | jq -r '.errors[0].message // empty' 2>/dev/null)
+    [[ $probe == *.*.* ]] || break
+    probe=${probe#*.}
+  done
+  if [[ -z $zone_id || -z $acct_id ]]; then
+    [[ -n $last ]] && warn "Cloudflare said: $last"
+    die "Could not find the zone for $domain. Make sure the domain is on this Cloudflare account and the token covers that zone with Zone:DNS:Edit (and Zone:Zone:Read)."
+  fi
+
+  info "Creating the tunnel..."
+  local tname="v2hypevpn-${domain//./-}" tresp tid ttoken
+  tresp=$(cf_api POST "/accounts/$acct_id/cfd_tunnel" "$(printf '{"name":"%s","config_src":"cloudflare"}' "$tname")")
+  tid=$(printf '%s' "$tresp" | jq -r '.result.id // empty')
+  ttoken=$(printf '%s' "$tresp" | jq -r '.result.token // empty')
+  if [[ -z $tid ]]; then  # already exists -> reuse it
+    tid=$(cf_api GET "/accounts/$acct_id/cfd_tunnel?name=$tname&is_deleted=false" | jq -r '.result[0].id // empty')
+    [[ -n $tid ]] && ttoken=$(cf_api GET "/accounts/$acct_id/cfd_tunnel/$tid/token" | jq -r '.result // empty')
+  fi
+  [[ -n $tid && -n $ttoken ]] || die "Could not create the Cloudflare tunnel (check the token permissions)."
+
+  info "Configuring the tunnel route..."
+  cf_api PUT "/accounts/$acct_id/cfd_tunnel/$tid/configurations" \
+    "$(printf '{"config":{"ingress":[{"hostname":"%s","service":"http://web:8080"},{"service":"http_status:404"}]}}' "$domain")" \
+    | jq -e '.success == true' >/dev/null 2>&1 || warn "Could not set the tunnel ingress."
+
+  info "Creating the DNS record..."
+  local cname="$tid.cfargotunnel.com" existing dns_data
+  existing=$(cf_api GET "/zones/$zone_id/dns_records?name=$domain" | jq -r '.result[0].id // empty')
+  dns_data=$(printf '{"type":"CNAME","name":"%s","content":"%s","proxied":true}' "$domain" "$cname")
+  if [[ -n $existing ]]; then
+    cf_api PUT "/zones/$zone_id/dns_records/$existing" "$dns_data" | jq -e '.success == true' >/dev/null 2>&1 || warn "Could not update the DNS record."
+  else
+    cf_api POST "/zones/$zone_id/dns_records" "$dns_data" | jq -e '.success == true' >/dev/null 2>&1 || warn "Could not create the DNS record."
+  fi
+
+  env_set CF_TUNNEL_TOKEN "$ttoken" || die "Could not write CF_TUNNEL_TOKEN to .env"
+  env_set SITE_DOMAIN "$domain" || true
+  env_set SITE_URL "https://$domain" || true
+  env_set WEB_TLS_MODE tunnel || true
+  ok "Cloudflare tunnel ready for $domain (no open ports, no certificate needed)."
+}
+
+web_set_port() {
+  local port=${1:-}
+  [[ $port =~ ^[0-9]+$ ]] || die "Usage: V2hypeVpn web port <number>"
+  env_set WEB_PORT "$port" || die "Could not write WEB_PORT to .env"
+  env_set WEB_TLS_MODE none || true
+  ok "Website port set to $port. Apply it with: V2hypeVpn web up"
+}
+
+action_web() {
+  local sub=${1:-status}
+  shift || true
+  case $sub in
+    install | up | start)
+      # optional flags: --tls / --tunnel pick the exposure mode for this bring-up
+      case ${1:-} in
+        --tls) env_set WEB_TLS_MODE tls ;;
+        --tunnel) env_set WEB_TLS_MODE tunnel ;;
+        --plain | --port) env_set WEB_TLS_MODE none ;;
+      esac
+      web_up
+      ;;
+    down | stop) web_down ;;
+    restart)
+      web_down
+      web_up
+      ;;
+    status) web_status ;;
+    cert) web_cert ;;
+    logs)
+      require_docker
+      web_compose logs -f --tail=200 "${1:-web}"
+      ;;
+    domain)
+      web_set_domain "$@"
+      web_up
+      ;;
+    tunnel) web_set_tunnel "$@" ;;
+    dns)
+      web_set_dns "$@"
+      web_up
+      ;;
+    cf)
+      web_set_cf "$@"
+      web_up
+      ;;
+    port) web_set_port "$@" ;;
+    url)
+      if [[ -n ${1:-} ]]; then
+        env_set SITE_URL "$1" && ok "Site address set to $1"
+      else
+        web_url
+      fi
+      ;;
+    *) die "Unknown web command: $sub (use: install|up|down|restart|status|cert|logs|domain|dns|cf|tunnel|port|url)" ;;
+  esac
+}
+
+# ----------------------------------------------------------------------------- the app
+
+# The repository the app's builds are published in. A customer who forked the app
+# points this at their own repository.
+app_release_repo() {
+  local repo
+  repo=$(env_get KARA_APP_RELEASE_REPO "")
+  printf '%s\n' "${repo:-V2hypeVpn/KARA}"
+}
+
+app_release_url() {
+  printf 'https://github.com/%s/releases/latest/download/KARA.apk\n' "$(app_release_repo)"
+}
+
+app_latest_version() {
+  # The newest published tag, without needing the GitHub API token.
+  local repo
+  repo=$(app_release_repo)
+  curl -fsSL --connect-timeout 10 --max-time 30 \
+    "https://api.github.com/repos/$repo/releases/latest" 2>/dev/null \
+    | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' \
+    | head -n 1 | sed 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)"/\1/'
+}
+
+# action_app [download] -- show the newest build of the app, or download it.
+action_app() {
+  local want_download=0
+  case ${1:-} in
+    download) want_download=1 ;;
+    "") ;;
+    *) die "Usage: V2hypeVpn app [download]" ;;
+  esac
+
+  section "The KARA app"
+  local repo latest
+  repo=$(app_release_repo)
+  info "The app is published in: $repo"
+
+  latest=$(app_latest_version)
+  if [[ -z $latest ]]; then
+    warn "The newest version could not be looked up (no internet, or the repository is private)."
+    info "You can download it by hand: $(app_release_url)"
+    return 0
+  fi
+  latest=${latest#v}
+  ok "The newest version is $latest."
+
+  if ((want_download == 0)); then
+    info "Download it with: V2hypeVpn app download"
+    info "Or open this link on the phone: $(app_release_url)"
+    return 0
+  fi
+
+  local target="/tmp/KARA.apk"
+  info "Downloading the app ..."
+  if ! curl -fL --connect-timeout 15 --max-time 900 --retry 2 --progress-bar \
+    -o "$target" "$(app_release_url)"; then
+    rm -f -- "$target"
+    err "The download failed. Check the server's internet connection and try again."
+    return 1
+  fi
+  ok "The app was downloaded to $target ($(human_bytes "$(file_size "$target")"))."
+  info "Send the file to the phone and open it there (Android asks you to allow this source once)."
+}
+
+# ----------------------------------------------------------------------------- kara settings
+
+kara_setup() {
+  # Writes the KARA settings into the shared settings table, inside the container.
+  # The secrets are encrypted by the server and are never printed.
+  require_docker
+  section "KARA settings"
+  local -a args=("$@")
+  if ((${#args[@]} == 0)); then
+    die "Usage: V2hypeVpn setup --api-base URL [--sms-provider ...] [--sms-api-key ...] ..."
+  fi
+  info "Writing the settings ..."
+  if compose run --rm --no-deps -T --entrypoint python migrate -m app.tools.kara_setup "${args[@]}" </dev/null; then
+    ok "The settings were saved."
+  else
+    die "The settings could not be written."
+  fi
+}
+
+usage() {
+  cat <<EOF
+V2hypeVpn control panel (v$(bot_version))
+
+Usage: V2hypeVpn [command]
+
+Without a command the interactive menu opens.
+
+Commands:
+  status                  Show server, container, worker and database status
+  backup [send]           Create a backup (send: also send it to Telegram)
+  restore <file> [--yes]  Restore a backup (a name in backups/ or a path; --yes: do not ask)
+  import <path|url>       Add a backup file from this server or download it
+  import-bot <file>       Import another selling bot's backup (users, balances, reseller panels)
+  update [--yes] [--pull-base]  Update to the latest version (--yes: do not ask; --pull-base: also refresh Docker base images)
+  agent [setup]           Process a request of the bot's in-bot updater (setup: install the agent)
+  logs [service]          Follow the logs of bot, worker, postgres, redis, migrate or all (default)
+  restart                 Recreate the bot and worker containers (applies .env changes)
+  uninstall [--yes] [--keep-data|--delete-data]
+                           Remove the server completely (containers, images, files and the
+                           command). --keep-data leaves the database and the backups in
+                           place; --delete-data removes them too.
+  web <cmd>               Manage the V2hype Vpn website:
+                            up [--tls|--tunnel]  build & start (optionally with HTTPS or a Cloudflare tunnel)
+                            down | restart | status | logs [service]
+                            domain <domain> [email]   use a domain with an automatic certificate
+                            cf <domain> [api-token]   automatic Cloudflare tunnel (creates tunnel + DNS)
+                            tunnel <token>            use a Cloudflare tunnel with a connector token
+                            port <number>             change the exposed port
+                            url [address]             show or set the public site address
+  proxy <cmd>             Share :443 with another service behind the hosting proxy (e.g. your x-ui panel):
+                            add <domain> <host:port> [http|https]  front a service and give it auto HTTPS
+                            rm <domain>                            remove a route
+                            list                                   show the extra routes
+  setup <options>         Write the KARA settings (the API address, the SMS panel, the brand):
+                            --api-base URL            the public address of the KARA API
+                            --sms-provider NAME       kavenegar | niazpak | melipayamak | smsir | console
+                            --sms-api-key KEY         the API key of the SMS panel
+                            --sms-sender TEXT         the sender number or id
+                            --sms-enabled yes|no      turn the SMS service on
+                            --admin-password PASS     the admin panel password (hashed before it is stored)
+                            --admin-users a,b         comma-separated admin usernames
+                            --license-price N         the price of a bot license (Toman)
+                            --license-days N          the length of one bot license (days)
+  app [download]          Show the newest build of the app, or download it to /tmp/KARA.apk
+  version                 Show the installed version
+  help                    Show this help
+
+Project directory: $DIR
+Backups directory: $BACKUP_DIR
+EOF
+}
+
+main() {
+  local cmd=${1:-}
+  if (($# > 0)); then
+    shift
+  fi
+  case $cmd in
+    "")
+      INTERACTIVE=1
+      preflight
+      agent_setup >/dev/null 2>&1 || true  # self-heal: ensure the in-bot updater agent is installed
+      main_menu
+      ;;
+    status)
+      preflight
+      agent_setup >/dev/null 2>&1 || true  # self-heal the updater agent so the bot's panel sees it
+      action_status
+      ;;
+    uninstall)
+      preflight
+      # A scripted uninstall needs to say what it will do, so the flags are read here.
+      case ${1:-} in
+        --yes | -y) ASSUME_YES=1 ;;
+        --keep-data) KEEP_DATA=1 ;;
+        --delete-data) KEEP_DATA=0 ;;
+      esac
+      action_uninstall
+      ;;
+    backup)
+      preflight
+      case ${1:-} in
+        "" | create) tool_create || exit 1 ;;
+        send | --send) tool_create --send || exit 1 ;;
+        *) die "Unknown option for backup: $1 (use: V2hypeVpn backup [send])" ;;
+      esac
+      ;;
+    restore)
+      preflight
+      if [[ -z ${1:-} ]]; then
+        die "Usage: V2hypeVpn restore <file> [--yes]"
+      fi
+      if [[ ${2:-} == --yes || ${2:-} == -y ]]; then
+        ASSUME_YES=1
+      fi
+      resolve_backup_arg "$1"
+      restore_backup_file "$IMPORTED" || exit 1
+      ;;
+    import)
+      preflight
+      if [[ -z ${1:-} ]]; then
+        die "Usage: V2hypeVpn import <path|url>"
+      fi
+      if [[ $1 =~ ^https?:// ]]; then
+        import_url "$1" || exit $?
+      else
+        import_path "$1" || exit $?
+      fi
+      info "Restore it with: V2hypeVpn restore $(basename -- "$IMPORTED")"
+      ;;
+    import-bot)
+      preflight
+      action_import_bot "${1:-}"
+      ;;
+    update)
+      for arg in "$@"; do
+        case $arg in
+          --yes | -y) ASSUME_YES=1 ;;
+          --pull-base) PULL_BASE=yes ;;
+        esac
+      done
+      preflight
+      agent_setup >/dev/null 2>&1 || true  # make sure the agent is installed before/after updates
+      action_update
+      ;;
+    agent)
+      preflight
+      case ${1:-run} in
+        run) action_agent ;;
+        setup)
+          agent_setup
+          ok "Updater agent installed (the bot's admin panel can check and install updates)."
+          ;;
+        *) die "Usage: V2hypeVpn agent [setup]" ;;
+      esac
+      ;;
+    logs)
+      preflight
+      require_docker
+      case ${1:-all} in
+        all) compose logs -f --tail=200 ;;
+        postgres | redis | migrate | bot | worker) compose logs -f --tail=200 "$1" ;;
+        *) die "Unknown service: $1 (choose one of: $SERVICES, all)" ;;
+      esac
+      ;;
+    restart)
+      preflight
+      require_docker
+      action_restart || exit 1
+      ;;
+    web)
+      preflight
+      action_web "$@"
+      ;;
+    app)
+      preflight
+      action_app "$@"
+      ;;
+    kara-setup | kara)
+      preflight
+      kara_setup "$@"
+      ;;
+    proxy)
+      preflight
+      local psub=${1:-list}; shift || true
+      case $psub in
+        add) managed_proxy_add "$@" ;;
+        rm | remove | del) managed_proxy_rm "$@" ;;
+        list | ls) managed_proxy_list ;;
+        *) die "Usage: V2hypeVpn proxy [add <domain> <host:port> [http|https] | rm <domain> | list]" ;;
+      esac
+      ;;
+    version | -v | --version)
+      info "V2hypeVpn v$(bot_version) (build $(current_build), $(install_mode) install)"
+      ;;
+    help | -h | --help)
+      usage
+      ;;
+    *)
+      err "Unknown command: $cmd"
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"

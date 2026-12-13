@@ -1,0 +1,263 @@
+"""Keyboards and callback data of the virtual services shop (prefixes `gs` user, `ags` admin)."""
+
+from __future__ import annotations
+
+from aiogram.filters.callback_data import CallbackData
+from aiogram.types import InlineKeyboardMarkup
+
+from app.db.models import Category, Product
+from app.keyboards.common import AdminCB, AdminListCB, MenuCB, ServiceCB
+from app.texts import common
+from app.texts import virtual as t
+from app.ui.buttons import Kb, blue, green, red
+from app.utils.text import fit, money
+
+
+class GsCB(CallbackData, prefix="gs"):
+    """User: action = home | cat | prod | disc | buy | pay | code (id = service: request a login code) |
+    search (id = category: ask for a country name). arg = sort ("c" cheapest / "e" most expensive). page = 0-based."""
+
+    action: str
+    id: int = 0
+    arg: str = ""
+    page: int = 0
+
+
+class AgsCB(CallbackData, prefix="ags"):
+    """Admin: action = home | cats | cat | cat_add | cat_toggle | cat_del | cat_del_ok | prods | prod | prod_add |
+    prod_toggle | prod_number | prod_del | prod_del_ok | edit (arg = field) | skip | clear | ok | pending | order |
+    deliver | reject | code (send a virtual number's login code)."""
+
+    action: str
+    id: int = 0
+    arg: str = ""
+
+
+# ---------------------------------------------------------------------------- user
+
+
+def home(categories: list[Category]) -> InlineKeyboardMarkup:
+    kb = Kb()
+    kb.rows([blue(fit(f"{c.icon or '✨'} {c.title}", 32), GsCB(action="cat", id=c.id)) for c in categories], width=2)
+    return kb.back(MenuCB(action="home")).markup()
+
+
+PAGE = 10
+
+
+def category(products: list[Product], category_id: int = 0, *, sort: str = "c", page: int = 0,
+             pages: int = 1, searching: bool = False, number_shop: bool = False) -> InlineKeyboardMarkup:
+    """Product list of a virtual category.
+
+    For a virtual-number shop (`number_shop`) it is a 3-column table [country+flag · price · stock];
+    for every other virtual category (Telegram Premium, AI subscriptions, …) it is a normal one
+    button-per-product list. Every row/cell opens that product; the price header toggles the sort."""
+    from app.services import virtual as vs
+    from app.utils.flags import flag_emoji
+
+    kb = Kb()
+    if number_shop:
+        if products or searching:
+            next_sort = "e" if sort == "c" else "c"
+            arrow = " ↑" if sort == "c" else " ↓"
+            kb.row(
+                red(t.VS_COL_COUNTRY, GsCB(action="cat", id=category_id, arg=sort, page=page)),
+                red(t.VS_COL_PRICE + arrow, GsCB(action="cat", id=category_id, arg=next_sort)),
+                red(t.VS_COL_STATUS, GsCB(action="cat", id=category_id, arg=sort, page=page)),
+            )
+        for product in products:
+            avail = vs.in_stock(product)
+            has_flag = any(0x1F1E6 <= ord(ch) <= 0x1F1FF for ch in (product.title or ""))
+            title = (product.title or "") if has_flag else f"{flag_emoji(product.title)} {product.title or ''}"
+            kb.row(
+                blue(fit(title, 20), GsCB(action="prod", id=product.id)),
+                blue(f"{product.price:,}", GsCB(action="prod", id=product.id)),
+                (green if avail else red)(t.VS_CELL_IN if avail else t.VS_CELL_OUT, GsCB(action="prod", id=product.id)),
+            )
+    else:
+        # normal categories: sort row + one button per product
+        if len(products) + (1 if searching else 0) > 0 and (pages > 1 or searching or len(products) > 1):
+            cheapest = ("✅ " if sort == "c" else "") + t.BTN_VS_CHEAPEST
+            priciest = ("✅ " if sort == "e" else "") + t.BTN_VS_PRICIEST
+            kb.row(green(cheapest, GsCB(action="cat", id=category_id, arg="c")),
+                   blue(priciest, GsCB(action="cat", id=category_id, arg="e")))
+        for product in products:
+            label = t.PRODUCT_BUTTON.format(title=product.title, price=money(product.price))
+            kb.row(blue(fit(label, 40), GsCB(action="prod", id=product.id)))
+    if pages > 1:
+        kb.row(
+            blue(common.BTN_PREV, GsCB(action="cat", id=category_id, arg=sort, page=page - 1)) if page > 0 else None,
+            blue(t.VS_PAGE.format(page=page + 1, pages=pages), GsCB(action="cat", id=category_id, arg=sort, page=page)),
+            blue(common.BTN_NEXT, GsCB(action="cat", id=category_id, arg=sort, page=page + 1)) if page + 1 < pages else None,
+        )
+    if number_shop:
+        kb.row(blue(t.BTN_VS_SEARCH, GsCB(action="search", id=category_id)))
+    if searching:
+        kb.row(green(t.BTN_VS_SEARCH_CLEAR, GsCB(action="cat", id=category_id, arg=sort)))
+    return kb.back(GsCB(action="home")).markup()
+
+
+def product(product: Product, available: bool) -> InlineKeyboardMarkup:
+    kb = Kb()
+    if available:
+        kb.row(green(t.BTN_VS_BUY, GsCB(action="buy", id=product.id)), blue(t.BTN_VS_DISCOUNT, GsCB(action="disc", id=product.id)))
+    back = GsCB(action="cat", id=product.category_id) if product.category_id else GsCB(action="home")
+    return kb.back(back).markup()
+
+
+def cancel_to(back: CallbackData) -> InlineKeyboardMarkup:
+    return Kb().cancel(back).markup()
+
+
+def confirm(product_id: int) -> InlineKeyboardMarkup:
+    return Kb().row(green(t.BTN_VS_PAY, GsCB(action="pay", id=product_id))).back(GsCB(action="prod", id=product_id)).markup()
+
+
+def order_registered(service_id: int) -> InlineKeyboardMarkup:
+    return (
+        Kb()
+        .row(blue(t.BTN_VS_VIEW_ORDER, ServiceCB(kind="virtual", id=service_id)))
+        .row(blue(common.BTN_HOME, MenuCB(action="home")))
+        .markup()
+    )
+
+
+def order_view(service_id: int = 0, *, get_code: bool = False, has_file: bool = False) -> InlineKeyboardMarkup:
+    return (
+        Kb()
+        .row(green(t.BTN_VS_GET_CODE, GsCB(action="code", id=service_id)) if get_code else None)
+        .row(blue(t.BTN_VS_GET_FILE, GsCB(action="file", id=service_id)) if has_file else None)
+        .row(blue(t.BTN_VS_SUPPORT, MenuCB(action="support")))
+        .back(MenuCB(action="services"))
+        .markup()
+    )
+
+
+# ---------------------------------------------------------------------------- admin
+
+
+def section(pending: int) -> InlineKeyboardMarkup:
+    return (
+        Kb()
+        .row(green(t.BTN_AVS_PENDING.format(count=pending), AgsCB(action="pending")))
+        .row(blue(t.BTN_AVS_CATEGORIES, AgsCB(action="cats")))
+        .row(blue(t.BTN_AVS_ALL_ORDERS, AdminListCB(what="orders", f="vir.all")))
+        .back(AdminCB(section="home"))
+        .markup()
+    )
+
+
+def back_to_section() -> InlineKeyboardMarkup:
+    return Kb().back(AgsCB(action="home"), t.BTN_AVS_BACK_SECTION).markup()
+
+
+def categories(items: list[tuple[Category, int]]) -> InlineKeyboardMarkup:
+    kb = Kb()
+    for cat, count in items:
+        label = t.CATEGORY_BUTTON.format(mark="" if cat.is_active else "⏸ ", icon=cat.icon or "✨", title=cat.title, count=count)
+        kb.row(blue(fit(label, 40), AgsCB(action="cat", id=cat.id)))
+    kb.row(green(t.BTN_AVS_ADD_CATEGORY, AgsCB(action="cat_add")))
+    return kb.back(AgsCB(action="home"), t.BTN_AVS_BACK_SECTION).markup()
+
+
+def category_card(cat: Category) -> InlineKeyboardMarkup:
+    return (
+        Kb()
+        .row(green(t.BTN_AVS_PRODUCTS, AgsCB(action="prods", id=cat.id)))
+        .row(blue(t.BTN_AVS_EDIT_TITLE, AgsCB(action="edit", id=cat.id, arg="ctitle")),
+             blue(t.BTN_AVS_EDIT_ICON, AgsCB(action="edit", id=cat.id, arg="cicon")))
+        .row(blue(t.BTN_AVS_EDIT_DESC, AgsCB(action="edit", id=cat.id, arg="cdesc")))
+        .row(blue(t.BTN_AVS_DEACTIVATE if cat.is_active else t.BTN_AVS_ACTIVATE, AgsCB(action="cat_toggle", id=cat.id)),
+             red(t.BTN_AVS_DELETE, AgsCB(action="cat_del", id=cat.id)))
+        .back(AgsCB(action="cats"))
+        .markup()
+    )
+
+
+def products(cat_id: int, items: list[Product]) -> InlineKeyboardMarkup:
+    kb = Kb()
+    for item in items:
+        label = t.PRODUCT_ADMIN_BUTTON.format(mark="" if item.is_active else "⏸ ", title=item.title, price=money(item.price))
+        kb.row(blue(fit(label, 40), AgsCB(action="prod", id=item.id)))
+    kb.row(green(t.BTN_AVS_ADD_PRODUCT, AgsCB(action="prod_add", id=cat_id)))
+    return kb.back(AgsCB(action="cat", id=cat_id)).markup()
+
+
+def product_card(item: Product) -> InlineKeyboardMarkup:
+    def edit(label: str, field: str) -> object:
+        return blue(label, AgsCB(action="edit", id=item.id, arg=field))
+
+    back = AgsCB(action="prods", id=item.category_id) if item.category_id else AgsCB(action="cats")
+    return (
+        Kb()
+        .row(edit(t.BTN_AVS_EDIT_TITLE, "title"), edit(t.BTN_AVS_EDIT_PRICE, "price"))
+        .row(edit(t.BTN_AVS_EDIT_DAYS, "days"), edit(t.BTN_AVS_EDIT_STOCK, "stock"))
+        .row(edit(t.BTN_AVS_EDIT_PROMPT, "prompt"), edit(t.BTN_AVS_EDIT_PHOTO, "photo"))
+        .row(edit(t.BTN_AVS_EDIT_DESC, "desc"))
+        .row(blue(t.BTN_AVS_NUMBER_ON if (item.specs or {}).get("number_app") else t.BTN_AVS_NUMBER_OFF,
+                  AgsCB(action="prod_number", id=item.id)))
+        .row(blue(t.BTN_AVS_DEACTIVATE if item.is_active else t.BTN_AVS_ACTIVATE, AgsCB(action="prod_toggle", id=item.id)),
+             red(t.BTN_AVS_DELETE, AgsCB(action="prod_del", id=item.id)))
+        .back(back)
+        .markup()
+    )
+
+
+def confirm_delete(action: str, item_id: int, back: AgsCB) -> InlineKeyboardMarkup:
+    return Kb().row(red(t.BTN_AVS_DELETE_OK, AgsCB(action=action, id=item_id))).back(back).markup()
+
+
+def form_step(back: AgsCB, *, skip: bool = False, clear: bool = False) -> InlineKeyboardMarkup:
+    kb = Kb()
+    if skip:
+        kb.row(blue(t.BTN_AVS_SKIP, AgsCB(action="skip")))
+    if clear:
+        kb.row(blue(t.BTN_AVS_CLEAR, AgsCB(action="clear")))
+    return kb.cancel(back).markup()
+
+
+def form_confirm(back: AgsCB) -> InlineKeyboardMarkup:
+    return Kb().row(green(t.BTN_AVS_CONFIRM, AgsCB(action="ok"))).cancel(back).markup()
+
+
+def pending(items: list[tuple[str, int]], page: int, pages: int) -> InlineKeyboardMarkup:
+    kb = Kb()
+    for label, service_id in items:
+        kb.row(blue(fit(label, 40), AgsCB(action="order", id=service_id)))
+    kb.row(
+        blue(common.BTN_PREV, AgsCB(action="pending", id=page - 1)) if page > 0 else None,
+        blue(common.BTN_NEXT, AgsCB(action="pending", id=page + 1)) if page + 1 < pages else None,
+    )
+    return kb.back(AgsCB(action="home"), t.BTN_AVS_BACK_SECTION).markup()
+
+
+def order_card(service_id: int, user_id: int, status: str, *, number: bool = False) -> InlineKeyboardMarkup:
+    kb = Kb()
+    if number and status in ("active", "expired"):
+        kb.row(green(t.BTN_AVS_SEND_CODE, AgsCB(action="code", id=service_id)))
+    if status == "pending":
+        kb.row(green(t.BTN_AVS_DELIVER, AgsCB(action="deliver", id=service_id)))
+        kb.row(red(t.BTN_AVS_REJECT, AgsCB(action="reject", id=service_id)))
+    elif status in ("active", "expired"):
+        kb.row(blue(t.BTN_AVS_EDIT_DELIVERY, AgsCB(action="deliver", id=service_id)))
+    kb.row(blue(t.BTN_AVS_USER, AdminListCB(what="user", id=user_id)))
+    return kb.back(AgsCB(action="pending")).markup()
+
+
+def code_request(service_id: int) -> InlineKeyboardMarkup:
+    return (
+        Kb()
+        .row(green(t.BTN_AVS_SEND_CODE, AgsCB(action="code", id=service_id)))
+        .row(blue(t.BTN_VS_VIEW_ORDER, AgsCB(action="order", id=service_id)))
+        .markup()
+    )
+
+
+def notify_order(service_id: int) -> InlineKeyboardMarkup:
+    return (
+        Kb()
+        .row(green(t.BTN_AVS_DELIVER, AgsCB(action="deliver", id=service_id)),
+             red(t.BTN_AVS_REJECT, AgsCB(action="reject", id=service_id)))
+        .row(blue(t.BTN_VS_VIEW_ORDER, AgsCB(action="order", id=service_id)))
+        .markup()
+    )

@@ -1,0 +1,104 @@
+# نصب روی هاست/سرور بدون داکر و انتقال از سرور داکری
+
+این راهنما برای زمانی است که می‌خواهی V2hypeVpn را **بدون داکر** روی یک سرور/هاست لینوکسی (VPS) نصب
+کنی، یا یک ربات در حال اجرا روی سرور داکری را با **تمام دیتابیس** به چنین هاستی منتقل کنی.
+
+> 💡 **نصب روی هاست اشتراکی (cPanel / DirectAdmin بدون ترمینال و بدون Docker):**
+> از نسخهٔ جدید، نصب کامل روی هاست اشتراکی با **SQLite + DbRedis + Webhook + HTTP Cron** و ویزارد تحت وب `/setup` بدون نیاز به SSH پشتیبانی می‌شود. برای راهنمای کامل هاست اشتراکی به فایل [راهنمای هاست اشتراکی (CPANEL_HOST_INSTALL.md)](CPANEL_HOST_INSTALL.md) مراجعه کنید.
+>
+> فایل فعلی مخصوص نصب مستقیم روی **VPS / سرور لینوکسی (بدون داکر و با سرویس‌های systemd)** است.
+
+## پیش‌نیازها
+
+- سرور Ubuntu 22.04/24.04 یا Debian 12 با دسترسی `root` (یا `sudo`).
+- توکن ربات از [@BotFather] و شناسهٔ عددی ادمین (از [@userinfobot]).
+- اینترنت برای نصب بسته‌ها.
+
+نصب‌کننده خودش این‌ها را نصب می‌کند: Python + virtualenv، PostgreSQL، Redis، و سرویس‌های systemd.
+
+## نصب تازه (بدون داکر)
+
+```bash
+# روی سرور، به‌صورت root:
+git clone https://github.com/V2hypeVpn/V2hypeVpn.git /opt/V2hypeVpn
+cd /opt/V2hypeVpn
+sudo ./scripts/install-host.sh
+```
+
+نصب‌کننده توکن و آیدی ادمین را می‌پرسد (یا می‌توانی بدون پرسش بدهی):
+
+```bash
+sudo BOT_TOKEN=123:ABC ADMIN_IDS=111111111 ./scripts/install-host.sh --yes
+```
+
+در پایان، ربات و worker به‌صورت دو سرویس systemd اجرا می‌شوند و با ری‌استارت سرور هم خودکار بالا می‌آیند.
+
+## مدیریت
+
+```bash
+systemctl status v2hypevpn-host-bot
+systemctl restart v2hypevpn-host-bot v2hypevpn-host-worker
+journalctl -u v2hypevpn-host-bot -f      # لاگ زنده
+```
+
+تنظیمات در `/opt/v2hypevpn/.env` است؛ بعد از تغییر، سرویس‌ها را ری‌استارت کن.
+
+## به‌روزرسانی
+
+```bash
+cd /opt/V2hypeVpn
+git pull
+.venv/bin/pip install -r requirements.txt
+set -a && . ./.env && set +a && .venv/bin/alembic upgrade head
+systemctl restart v2hypevpn-host-bot v2hypevpn-host-worker
+```
+
+## انتقال ربات از سرور داکری به این هاست (با کل دیتابیس)
+
+۱) روی **سرور داکری** (جایی که الان ربات اجراست) یک بکاپ کامل بگیر:
+
+```bash
+V2hypeVpn backup
+# فایل در پوشهٔ backups/ ساخته می‌شود: v2hypevpn-backup-YYYYMMDD-HHMMSS.tar.gz
+```
+
+۲) فایل بکاپ را به هاست جدید کپی کن (مثلاً با `scp`):
+
+```bash
+scp backups/v2hypevpn-backup-*.tar.gz root@HOST_IP:/root/
+```
+
+۳) روی **هاست جدید** نصب کن و همان لحظه دیتابیس را وارد کن:
+
+```bash
+git clone https://github.com/V2hypeVpn/V2hypeVpn.git /opt/V2hypeVpn
+cd /opt/V2hypeVpn
+sudo ./scripts/install-host.sh --restore /root/v2hypevpn-backup-*.tar.gz
+```
+
+بکاپ شامل همهٔ دیتا (کاربران، سرویس‌ها، کیف‌پول، پنل‌ها، لایسنس‌ها، تنظیمات و …) است، پس ربات دقیقاً
+با همان وضعیت بالا می‌آید. توکن را همان توکن قبلی بده تا همان ربات باشد.
+
+> اگر قبلاً نصب کرده‌ای و فقط می‌خواهی دیتا را وارد کنی:
+> ```bash
+> cd /opt/V2hypeVpn && set -a && . ./.env && set +a
+> .venv/bin/python -m app.tools.backup restore /path/backup.tar.gz --yes
+> systemctl restart v2hypevpn-host-bot v2hypevpn-host-worker
+> ```
+
+## انتقال از این هاست به جای دیگر
+
+همین روش برعکس کار می‌کند: روی هاست `.venv/bin/python -m app.tools.backup create` بزن، فایل را ببر و روی
+مقصد `--restore` کن. بکاپ‌ها بین نصب داکری و نصب هاستی **سازگار** هستند.
+
+## رفع اشکال
+
+- سرویس بالا نمی‌آید: `journalctl -u v2hypevpn-host-bot -n 50` را ببین.
+- خطای اتصال به دیتابیس: مطمئن شو `postgresql` و `redis-server` اجرا هستند
+  (`systemctl status postgresql redis-server`) و مقادیر `.env` درست‌اند.
+- توزیع غیر از Ubuntu/Debian: بسته‌های معادل (python3-venv، postgresql، redis) را دستی نصب کن و
+  مراحل نصب‌کننده را دستی اجرا کن (venv، pip install، ساخت دیتابیس، `.env`، `alembic upgrade head`،
+  و سرویس systemd).
+
+[@BotFather]: https://t.me/BotFather
+[@userinfobot]: https://t.me/userinfobot
