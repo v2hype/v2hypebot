@@ -57,9 +57,15 @@
 
 ### Option 1 — Linux VPS (Docker)
 
+One-line installer (Ubuntu 22.04 / 24.04 / 26.04):
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/v2hype/v2hypebot/main/install.sh)
+```
+
+Or clone manually:
 1. Clone this repository on your server:
    ```bash
-   git clone <YOUR_GITHUB_REPO_URL> /opt/V2hypeVpn
+   git clone https://github.com/v2hype/v2hypebot.git /opt/V2hypeVpn
    cd /opt/V2hypeVpn
    ```
 2. Run the interactive installer:

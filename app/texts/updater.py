@@ -157,7 +157,7 @@ GH_NOT_SET = "تنظیم نشده"
 GH_ASK_REPO = (
     "📦 <b>مخزن گیت‌هاب را بفرستید</b>\n\n"
     "می‌توانید به‌صورت <code>owner/repo</code> یا لینک کامل گیت‌هاب بفرستید\n"
-    "(مثال: <code>V2hypeVpn/V2hypeVpn</code> — برای پاک کردن <code>-</code> بفرستید):"
+    "(مثال: <code>v2hype/v2hypebot</code> — برای پاک کردن <code>-</code> بفرستید):"
 )
 GH_ASK_BRANCH = (
     "🌿 <b>نام شاخه (Branch) را بفرستید</b>\n\n"

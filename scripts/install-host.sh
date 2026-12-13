@@ -22,7 +22,7 @@ SERVICE_USER=${SERVICE_USER:-v2hypevpn}
 PY=${PYTHON:-python3}
 ASSUME_YES=0
 RESTORE_FILE=""
-REPO_URL=${REPO_URL:-https://github.com/V2hypeVpn/V2hypeVpn.git}
+REPO_URL=${REPO_URL:-https://github.com/v2hype/v2hypebot.git}
 REPO_REF=${REPO_REF:-}
 
 C_B=$'\e[1m'; C_G=$'\e[32m'; C_Y=$'\e[33m'; C_R=$'\e[31m'; C_0=$'\e[0m'

@@ -64,7 +64,7 @@ sudo apt update && sudo apt install -y python3.13 python3.13-venv
 ```bash
 sudo mkdir -p /opt/V2hypeVpn
 sudo chown -R "$USER":"$USER" /opt/V2hypeVpn
-git clone https://github.com/V2hypeVpn/V2hypeVpn.git /opt/V2hypeVpn
+git clone https://github.com/v2hype/v2hypebot.git /opt/V2hypeVpn
 cd /opt/V2hypeVpn
 ```
 
@@ -163,7 +163,7 @@ sudo ufw --force enable
 
 ```bash
 sudo mkdir -p /opt/V2hypeVpn && cd /opt/V2hypeVpn
-git clone https://github.com/V2hypeVpn/V2hypeVpn.git .
+git clone https://github.com/v2hype/v2hypebot.git .
 python3.13 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt -r web/requirements.txt

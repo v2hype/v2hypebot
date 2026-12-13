@@ -5,7 +5,7 @@
 #   bash <(curl -fsSL http://<seller license server>/install)
 # The seller installs from GitHub with the signing key (the bot then runs without a license and serves
 # the license server):
-#   bash <(curl -fsSL https://raw.githubusercontent.com/V2hypeVpn/V2hypeVpn/HEAD/install.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/v2hype/v2hypebot/main/install.sh)
 #
 # It installs the prerequisites (ca-certificates, curl, git, openssl, gzip, Docker Engine + Compose),
 # configures a Docker Hub mirror when Docker Hub is blocked, downloads the bot, creates .env (asks for
@@ -16,7 +16,7 @@
 # Options (or environment variables):
 #   --branch NAME       VIPBOT_BRANCH   git branch (default: the repository's default branch)
 #   --dir PATH          VIPBOT_DIR      install directory (default /opt/V2hypeVpn)
-#   --repo URL          VIPBOT_REPO     git repository (default https://github.com/V2hypeVpn/V2hypeVpn.git;
+#   --repo URL          VIPBOT_REPO     git repository (default https://github.com/v2hype/v2hypebot.git;
 #                                       a local path or file:// URL works too)
 #   --license CODE      VIPBOT_LICENSE_CODE       customer: the license code (asked when missing)
 #   --signing-key KEY   VIPBOT_SIGNING_KEY        seller: the signing key (asked when missing)
@@ -47,8 +47,8 @@ export LC_ALL=C
 # The code must stay readable for the container user (uid 1000) whatever root's umask is.
 umask 022
 
-readonly DEFAULT_REPO="https://github.com/V2hypeVpn/V2hypeVpn.git"
-readonly RAW_URL="https://raw.githubusercontent.com/V2hypeVpn/V2hypeVpn/HEAD/install.sh"
+readonly DEFAULT_REPO="https://github.com/v2hype/v2hypebot.git"
+readonly RAW_URL="https://raw.githubusercontent.com/v2hype/v2hypebot/main/install.sh"
 readonly TG_API="https://api.telegram.org"
 readonly TOKEN_RE='^[0-9]{5,}:[A-Za-z0-9_-]{30,}$'
 readonly SUPPORTED_UBUNTU="22.04 24.04 26.04"

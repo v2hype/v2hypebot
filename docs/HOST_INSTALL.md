@@ -20,7 +20,7 @@
 
 ```bash
 # روی سرور، به‌صورت root:
-git clone https://github.com/V2hypeVpn/V2hypeVpn.git /opt/V2hypeVpn
+git clone https://github.com/v2hype/v2hypebot.git /opt/V2hypeVpn
 cd /opt/V2hypeVpn
 sudo ./scripts/install-host.sh
 ```
@@ -71,7 +71,7 @@ scp backups/v2hypevpn-backup-*.tar.gz root@HOST_IP:/root/
 ۳) روی **هاست جدید** نصب کن و همان لحظه دیتابیس را وارد کن:
 
 ```bash
-git clone https://github.com/V2hypeVpn/V2hypeVpn.git /opt/V2hypeVpn
+git clone https://github.com/v2hype/v2hypebot.git /opt/V2hypeVpn
 cd /opt/V2hypeVpn
 sudo ./scripts/install-host.sh --restore /root/v2hypevpn-backup-*.tar.gz
 ```

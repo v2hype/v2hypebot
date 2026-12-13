@@ -16,11 +16,11 @@
 ---------------------------------------------------------------------
 با SSH و کاربر root وارد سرور شوید و اجرا کنید:
 
-    bash <(curl -fsSL https://raw.githubusercontent.com/V2hypeVpn/V2hypeVpn/HEAD/install.sh)
+    bash <(curl -fsSL https://raw.githubusercontent.com/v2hype/v2hypebot/main/install.sh)
 
 اگر root نیستید:
 
-    curl -fsSL https://raw.githubusercontent.com/V2hypeVpn/V2hypeVpn/HEAD/install.sh | sudo bash
+    curl -fsSL https://raw.githubusercontent.com/v2hype/v2hypebot/main/install.sh | sudo bash
 
 نصب‌کننده Docker و همه پیش‌نیازها را نصب می‌کند و توکن ربات، آیدی ادمین
 و کلید اختیاری OpenRouter را می‌پرسد.
