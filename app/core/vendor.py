@@ -9,7 +9,7 @@ codes, sell them, creator login tokens).
 from __future__ import annotations
 
 # Ed25519 public key (raw 32 bytes, url-safe base64) of the seller.
-VENDOR_PUBLIC_KEY = "8d2m8tNj-64Ea1OedeUDWPF8xJ97tif27ZhJwdyB1_Y"
+VENDOR_PUBLIC_KEY = "I2B47B1gnm6ORR06h5ZPQgb0BK01RMQeSX69l_eSNo8"
 
 # Username (without @) of the seller's own bot, which sells licenses through the link
 # https://t.me/<VENDOR_BOT>?start=bl_<bot id>. Empty: customers are told to contact the seller.
