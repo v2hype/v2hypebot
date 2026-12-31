@@ -181,6 +181,18 @@ class PanelClient(ABC):
     async def delete_admin(self, username: str) -> None:
         raise NotSupported(f"{self.panel.type} panels have no admin-account API")
 
+    async def renew_admin(
+        self,
+        username: str,
+        *,
+        data_limit_bytes: int | None = None,
+        users_limit: int | None = None,
+        expire_at: datetime | None = None,
+    ) -> AdminAccount:
+        """Extend / renew an existing reseller admin account on the panel.
+        Raises NotSupported where the panel has no admin-account API, UserNotFound if deleted."""
+        raise NotSupported(f"{self.panel.type} panels have no admin-account API")
+
     async def admin_usage(self, username: str) -> AdminUsage:
         """Traffic / users of a reseller admin account. Raise UserNotFound when it is gone."""
         raise NotSupported(f"{self.panel.type} panels have no admin-account API")

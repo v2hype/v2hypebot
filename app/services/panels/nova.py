@@ -1000,6 +1000,45 @@ class NovaClient(XuiClient):
             users_limit=users_limit,
         )
 
+    async def renew_admin(
+        self,
+        username: str,
+        *,
+        data_limit_bytes: int | None = None,
+        users_limit: int | None = None,
+        expire_at: datetime | None = None,
+    ) -> AdminAccount:
+        row = await self._find_admin_row(username)
+        if row is None or not row.get("id"):
+            raise UserNotFound(f"admin {username!r} not found on the panel")
+        admin_id = int(row["id"])
+        cur_limit = int(row.get("dataLimit") or 0)
+        cur_used = int(row.get("usedBytes") or 0)
+        new_limit = cur_limit
+        if data_limit_bytes is not None:
+            if data_limit_bytes > 0:
+                base = max(cur_limit, cur_used) if cur_limit > 0 else cur_used
+                new_limit = base + int(data_limit_bytes)
+            else:
+                new_limit = 0
+        payload: dict[str, Any] = {
+            "id": admin_id,
+            "username": username,
+            "status": "active",
+            "dataLimit": int(new_limit),
+        }
+        try:
+            await self._obj("POST", f"/panel/api/admins/edit/{admin_id}", "renew admin", json_body=payload)
+        except PanelError:
+            await self._obj("POST", f"/panel/api/admins/update/{admin_id}", "renew admin", json_body=payload)
+        return AdminAccount(
+            username=username,
+            password="",
+            login_url=self.panel.base_url,
+            data_limit_bytes=new_limit or None,
+            users_limit=users_limit or None,
+        )
+
     async def delete_admin(self, username: str) -> None:
         row = await self._find_admin_row(username)
         if row is None or not row.get("id"):

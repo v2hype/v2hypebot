@@ -399,6 +399,43 @@ class HmPanelClient(BearerPanelClient):
             disabled=str(data.get("status") or "active").lower() != "active",
         )
 
+    async def renew_admin(
+        self,
+        username: str,
+        *,
+        data_limit_bytes: int | None = None,
+        users_limit: int | None = None,
+        expire_at: datetime | None = None,
+    ) -> AdminAccount:
+        row = await self._find_admin(username)
+        if row is None or not row.get("id"):
+            raise UserNotFound(f"admin {username!r} not found on the panel")
+        admin_id = str(row["id"])
+        cur_resp = await self._call("GET", f"{self.api}/admins/{path_quote(admin_id)}")
+        cur = self._expect(cur_resp, "admin details") if cur_resp.ok else row
+        cur_dict = cur if isinstance(cur, dict) else {}
+        payload: dict[str, Any] = {"status": "active"}
+        if data_limit_bytes is not None:
+            if data_limit_bytes > 0:
+                cur_balance = max(0, to_int(cur_dict.get("balance")))
+                payload["unlimitedTraffic"] = False
+                payload["balance"] = cur_balance + int(data_limit_bytes)
+            else:
+                payload["unlimitedTraffic"] = True
+        if users_limit is not None:
+            payload["maxClients"] = int(users_limit) if users_limit > 0 else 0
+        if expire_at is not None:
+            payload["expiryTime"] = to_ms(expire_at)
+        upd = await self._call("PATCH", f"{self.api}/admins/{path_quote(admin_id)}", json_body=payload)
+        self._expect(upd, "renew admin", 200, 201, 204)
+        return AdminAccount(
+            username=username,
+            password="",
+            login_url=self.dashboard_url(),
+            data_limit_bytes=payload.get("balance") if data_limit_bytes else None,
+            users_limit=users_limit or None,
+        )
+
     async def delete_admin(self, username: str) -> None:
         resp = await self._call("GET", f"{self.api}/admins", params={"search": username, "limit": 100})
         data = self._expect(resp, "search admins")

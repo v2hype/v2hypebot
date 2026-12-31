@@ -260,6 +260,52 @@ class PasarguardClient(BearerPanelClient):
         if resp.status != 404:
             self._expect(resp, "delete admin")
 
+    async def renew_admin(
+        self,
+        username: str,
+        *,
+        data_limit_bytes: int | None = None,
+        users_limit: int | None = None,
+        expire_at: datetime | None = None,
+    ) -> AdminAccount:
+        resp = await self._call("GET", "/api/admins", params={"username": username, "limit": 20})
+        data = self._expect(resp, "list admins")
+        rows = data.get("admins") if isinstance(data, dict) else data
+        row = next(
+            (r for r in rows or [] if isinstance(r, dict) and str(r.get("username") or "").lower() == username.lower()),
+            None,
+        )
+        if row is None:
+            raise UserNotFound(f"admin {username!r} not found on the panel")
+        payload: dict[str, Any] = {"is_disabled": False}
+        if row.get("status") is not None:
+            payload["status"] = "active"
+        if data_limit_bytes is not None:
+            cur_limit = to_int(row.get("data_limit"))
+            cur_used = to_int(row.get("used_traffic"))
+            # Add the plan quota on top of remaining balance (or used + new quota if expired/over).
+            if data_limit_bytes > 0:
+                base = max(cur_limit, cur_used) if cur_limit > 0 else cur_used
+                payload["data_limit"] = base + int(data_limit_bytes)
+            else:
+                payload["data_limit"] = None
+        if users_limit is not None:
+            overrides = dict(row.get("permission_overrides") or {}) if isinstance(row.get("permission_overrides"), dict) else {}
+            if users_limit > 0:
+                overrides["max_users"] = int(users_limit)
+            else:
+                overrides.pop("max_users", None)
+            payload["permission_overrides"] = overrides
+        upd = await self._call("PUT", f"/api/admin/{path_quote(username)}", json_body=payload)
+        self._expect(upd, "renew admin", 200, 201)
+        return AdminAccount(
+            username=username,
+            password="",
+            login_url=self.dashboard_url(),
+            data_limit_bytes=payload.get("data_limit"),
+            users_limit=users_limit or None,
+        )
+
     async def admin_usage(self, username: str) -> AdminUsage:
         # `GET /api/admins?username=` -> {"admins": [{total_users, used_traffic, data_limit, status,
         # permission_overrides: {max_users}}]}; active users from `GET /api/users?admin=&status=active`.

@@ -235,6 +235,21 @@ class MarzbanClient(BearerPanelClient):
         if resp.status != 404:
             self._expect(resp, "delete admin")
 
+    async def renew_admin(
+        self,
+        username: str,
+        *,
+        data_limit_bytes: int | None = None,
+        users_limit: int | None = None,
+        expire_at: datetime | None = None,
+    ) -> AdminAccount:
+        # Marzban has no per-admin quota/expiry fields; verify the admin still exists.
+        resp = await self._call("GET", f"/api/admin/usage/{path_quote(username)}")
+        if resp.status == 404:
+            raise UserNotFound(f"admin {username!r} not found on the panel")
+        self._expect(resp, "verify admin")
+        return AdminAccount(username=username, password="", login_url=self.dashboard_url())
+
     async def _count_users(self, admin: str, status: str | None = None) -> int | None:
         resp = await self._call("GET", "/api/users", params={"admin": admin, "status": status, "limit": 1})
         if not resp.ok:

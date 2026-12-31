@@ -1339,10 +1339,95 @@ async def reseller_usage(
 # ======================================================================= renewal
 
 
+async def _compatible_renew_plans(
+    session: AsyncSession, service: Service, account: ResellerAccount | None
+) -> list[Product]:
+    """All active reseller products compatible with this account's panel (or manual plans)."""
+    panel_id = account.panel_id if account is not None else None
+    rows = (
+        await session.execute(
+            select(Product)
+            .where(Product.kind == KIND.value, Product.is_active.is_(True), Product.days > 0)
+            .order_by(Product.sort_order, Product.price, Product.id)
+        )
+    ).scalars().all()
+    if panel_id is not None:
+        matched = [p for p in rows if p.panel_id == panel_id]
+        if matched:
+            return list(matched)
+    return list(rows)
+
+
+async def _resolve_renew_plan(
+    session: AsyncSession, state: FSMContext, service: Service, account: ResellerAccount | None
+) -> tuple[Product | None, list[Product]]:
+    plans = await _compatible_renew_plans(session, service, account)
+    data = await state.get_data()
+    chosen_map = data.get("rs_rplan")
+    chosen_id = int(chosen_map.get("pid") or 0) if isinstance(chosen_map, dict) and chosen_map.get("sid") == service.id else 0
+    if chosen_id:
+        for p in plans:
+            if p.id == chosen_id:
+                return p, plans
+    cur = await session.get(Product, service.product_id) if service.product_id else None
+    if cur is not None and cur.kind == KIND.value and cur.days > 0:
+        return cur, plans
+    if plans:
+        return plans[0], plans
+    return None, plans
+
+
+async def _sync_reseller_renewal(
+    app: App,
+    session: AsyncSession,
+    service: Service,
+    account: ResellerAccount | None,
+    plan: Product,
+    new_expires: datetime | None,
+) -> tuple[bool, str]:
+    """Apply the renewal live on the remote panel API (Marzban / Pasarguard / HMPanel / Nova)."""
+    if account is None or not account.username or not account.panel_id:
+        return False, "اطلاعات پنل روی اکانت ثبت نشده است"
+    panel = await session.get(Panel, account.panel_id)
+    if panel is None or not panel.is_active or panel.type not in AUTO_PANEL_TYPES:
+        return False, "پنل متصل غیرفعال یا خارج از پشتیبانی خودکار است"
+    traffic_gb, users, _ = product_specs(plan)
+    data_limit_bytes = gb_to_bytes(traffic_gb) if traffic_gb > 0 else 0
+    users_limit = users if users > 0 else 0
+    username = account.username
+    await session.commit()  # never hold DB locks during remote HTTP calls
+    try:
+        client = panel_base.get_client(panel, app)
+        await asyncio.wait_for(
+            client.renew_admin(
+                username,
+                data_limit_bytes=data_limit_bytes,
+                users_limit=users_limit,
+                expire_at=new_expires,
+            ),
+            timeout=API_TIMEOUT,
+        )
+        return True, ""
+    except NotSupported:
+        return False, f"پنل {panel.name} از تمدید خودکار پشتیبانی نمی‌کند"
+    except panel_base.UserNotFound:
+        return False, f"اکانت «{username}» روی پنل {panel.name} یافت نشد"
+    except TimeoutError:
+        return False, f"مهلت پاسخ پنل {panel.name} به پایان رسید"
+    except PanelError as exc:
+        logger.warning("Reseller auto renewal failed on panel %s for service %s: %s", panel.id, service.id, exc)
+        return False, fit(str(exc) or type(exc).__name__, 160)
+    except Exception as exc:
+        logger.exception("Reseller auto renewal crashed on panel %s for service %s", panel.id, service.id)
+        return False, type(exc).__name__
+
+
 async def _show_renew(
     event: CallbackQuery | Message, app: App, session: AsyncSession, state: FSMContext, user: User, service: Service, product: Product
 ) -> None:
     _, account = await load_order(session, service.id)
+    plans = await _compatible_renew_plans(session, service, account)
+    traffic, users, _ = product_specs(product)
     quote = await _quote(session, state, user, product.price, "rs_rcode", service.id)
     now = utcnow()
     base = max(now, service.expires_at) if service.expires_at else now
@@ -1353,7 +1438,10 @@ async def _show_renew(
     )
     text = texts.RENEW.format(
         title=esc(service.title),
+        plan=esc(product.title),
         username=esc((account.username if account else None) or texts.NO_VALUE),
+        traffic=fmt_traffic(traffic),
+        users=fmt_users(users),
         current=fmt_expiry(app, service.expires_at),
         days=num(product.days),
         new=jdate(base + timedelta(days=product.days), app.config.tz),
@@ -1361,15 +1449,21 @@ async def _show_renew(
         discount_line=discount_line,
         final=money(quote.final_price),
     )
-    await state.update_data(rs_rpay=service.id)
-    await render(event, app, text, kb.renew_kb(service.id))
+    await state.update_data(rs_rpay=service.id, rs_rplan={"sid": service.id, "pid": product.id})
+    await render(event, app, text, kb.renew_kb(service.id, can_change_plan=len(plans) > 1))
 
 
-async def _renewable(call: CallbackQuery, session: AsyncSession, user: User, service_id: int) -> tuple[Service, Product] | None:
-    service = await _own_service(call, session, user, service_id)
+async def _renewable(
+    call: CallbackQuery, session: AsyncSession, state: FSMContext, user: User, service_id: int
+) -> tuple[Service, Product] | None:
+    service, account = await load_order(session, service_id)
     if service is None:
+        await call.answer(common.NOT_FOUND, show_alert=True)
         return None
-    product = await session.get(Product, service.product_id) if service.product_id else None
+    if service.user_id != user.id:
+        await call.answer(common.NOT_ALLOWED, show_alert=True)
+        return None
+    product, _plans = await _resolve_renew_plan(session, state, service, account)
     problem = _renew_problem(service, product)
     if problem is not None:
         await call.answer(texts.RENEW_NOT_ALLOWED[problem], show_alert=True)
@@ -1382,18 +1476,67 @@ async def _renewable(call: CallbackQuery, session: AsyncSession, user: User, ser
 async def reseller_renew(
     call: CallbackQuery, callback_data: ServiceCB, app: App, session: AsyncSession, state: FSMContext, user: User
 ) -> None:
-    found = await _renewable(call, session, user, callback_data.id)
+    found = await _renewable(call, session, state, user, callback_data.id)
     if found is None:
         return
     await state.set_state(None)
     await _show_renew(call, app, session, state, user, *found)
 
 
+@router.callback_query(R.filter(F.action == "rplans"))
+async def reseller_renew_plans(
+    call: CallbackQuery, callback_data: kb.ResellerCB, app: App, session: AsyncSession, state: FSMContext, user: User
+) -> None:
+    found = await _renewable(call, session, state, user, callback_data.id)
+    if found is None:
+        return
+    service, current_plan = found
+    _, account = await load_order(session, service.id)
+    plans = await _compatible_renew_plans(session, service, account)
+    if not plans:
+        await call.answer(texts.RENEW_NO_PLANS, show_alert=True)
+        return
+    items = [
+        (p.id, f"{fit(p.title, 20)} · {fmt_days(p.days)} · {money(p.price)}")
+        for p in plans
+    ]
+    await state.update_data(rs_rplan={"sid": service.id, "pid": current_plan.id})
+    await render(
+        call,
+        app,
+        texts.RENEW_PICK_PLAN.format(title=esc(service.title)),
+        kb.renew_plans_kb(service.id, items, current_plan.id),
+    )
+
+
+@router.callback_query(R.filter(F.action == "rsetp"))
+async def reseller_renew_set_plan(
+    call: CallbackQuery, callback_data: kb.ResellerCB, app: App, session: AsyncSession, state: FSMContext, user: User
+) -> None:
+    data = await state.get_data()
+    rmap = data.get("rs_rplan")
+    service_id = int(rmap.get("sid") or 0) if isinstance(rmap, dict) else 0
+    if not service_id:
+        await call.answer(texts.ORDER_EXPIRED, show_alert=True)
+        return
+    service, account = await load_order(session, service_id)
+    if service is None or service.user_id != user.id:
+        await call.answer(common.NOT_ALLOWED, show_alert=True)
+        return
+    plans = await _compatible_renew_plans(session, service, account)
+    picked = next((p for p in plans if p.id == callback_data.id), None)
+    if picked is None:
+        await call.answer(texts.PRODUCT_NOT_FOUND, show_alert=True)
+        return
+    await state.update_data(rs_rplan={"sid": service.id, "pid": picked.id}, rs_rcode=None)
+    await _show_renew(call, app, session, state, user, service, picked)
+
+
 @router.callback_query(R.filter(F.action == "rdisc"))
 async def reseller_renew_discount(
     call: CallbackQuery, callback_data: kb.ResellerCB, app: App, session: AsyncSession, state: FSMContext, user: User
 ) -> None:
-    found = await _renewable(call, session, user, callback_data.id)
+    found = await _renewable(call, session, state, user, callback_data.id)
     if found is None:
         return
     await state.set_state(ResellerRenew.discount)
@@ -1406,8 +1549,8 @@ async def reseller_renew_discount_input(
     message: Message, app: App, session: AsyncSession, state: FSMContext, user: User
 ) -> None:
     service_id = (await state.get_data()).get("rs_rdisc") or 0
-    service, _ = await load_order(session, service_id)
-    product = await session.get(Product, service.product_id) if service is not None and service.product_id else None
+    service, account = await load_order(session, service_id)
+    product, _ = (await _resolve_renew_plan(session, state, service, account)) if service is not None else (None, [])
     if service is None or service.user_id != user.id or _renew_problem(service, product) is not None:
         await state.set_state(None)
         await render(message, app, texts.HOME, kb.home_kb())
@@ -1460,7 +1603,7 @@ async def _renew_pay(
     if service is None or service.user_id != user.id:
         await call.answer(common.NOT_ALLOWED, show_alert=True)
         return
-    product = await session.get(Product, service.product_id) if service.product_id else None
+    product, _ = await _resolve_renew_plan(session, state, service, account)
     problem = _renew_problem(service, product)
     if problem is not None:
         await call.answer(texts.RENEW_NOT_ALLOWED[problem], show_alert=True)
@@ -1476,7 +1619,7 @@ async def _renew_pay(
                 user_id=user.id,
                 kind=KIND,
                 quote=quote,
-                title=f"تمدید {service.title}",
+                title=f"تمدید {product.title}",
                 product_id=product.id,
                 service_id=service.id,
                 invoice_kind=InvoiceKind.RENEWAL,
@@ -1498,28 +1641,50 @@ async def _renew_pay(
     base = max(now, service.expires_at) if service.expires_at else now
     service.expires_at = base + timedelta(days=product.days)
     service.status = ServiceStatus.ACTIVE.value
+    service.product_id = product.id
+    service.title = product.title
+    service.price = product.price
     reset_reminders(service)
     expires_at, title, code_str = service.expires_at, service.title, result.invoice.code
     username = account.username if account is not None else None
+    panel_url = valid_url(account.panel_url) if account is not None else None
+    password = decrypt_password(app, account) if account is not None else None
+    traffic, users, _ = product_specs(product)
+    days = product.days
     await session.commit()
-    await state.update_data(rs_rcode=None)
+    await state.update_data(rs_rcode=None, rs_rplan=None)
+
+    # Immediately extend/sync the reseller account on the remote VPN panel.
+    sync_ok, sync_reason = await _sync_reseller_renewal(app, session, service, account, product, expires_at)
+
     if result.referrer_id:
         await safe_send(bot, result.referrer_id, texts.REFERRAL_REWARD.format(amount=money(result.referral_amount)))
     text = texts.RENEWED.format(
         title=esc(title),
+        url=esc((account.panel_url if account else None) or texts.NO_VALUE),
+        username=esc(username or texts.NO_VALUE),
+        password=esc(password or texts.NO_VALUE),
+        traffic=fmt_traffic(traffic),
+        users=fmt_users(users),
+        days=num(days),
         expires=jdate(expires_at, app.config.tz),
+        sync_status=texts.RENEW_SYNC_OK if sync_ok else texts.RENEW_SYNC_MANUAL,
         amount=money(quote.final_price),
         code=esc(code_str),
     )
-    await render(call, app, text, kb.renewed_kb(service_id))
-    note = texts.NOTIFY_RENEWED.format(
-        id=service_id,
-        user=await describe_user(session, user.id),
-        title=esc(title),
-        username=esc(username or texts.NO_VALUE),
-        expires=jdate(expires_at, app.config.tz),
-        amount=money(quote.final_price),
-        code=esc(code_str),
+    await render(call, app, text, kb.renewed_kb(service_id, panel_url))
+    sync_admin = texts.RENEW_SYNC_ADMIN_OK if sync_ok else texts.RENEW_SYNC_ADMIN_FAIL.format(reason=esc(sync_reason))
+    note = (
+        texts.NOTIFY_RENEWED.format(
+            id=service_id,
+            user=await describe_user(session, user.id),
+            title=esc(title),
+            username=esc(username or texts.NO_VALUE),
+            expires=jdate(expires_at, app.config.tz),
+            amount=money(quote.final_price),
+            code=esc(code_str),
+        )
+        + f"\n{sync_admin}"
     )
     await notify_admins(bot, app, note, kb.notify_view_kb(service_id))
 

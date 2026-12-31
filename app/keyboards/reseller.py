@@ -178,23 +178,34 @@ def usage_kb(service_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def renew_kb(service_id: int) -> InlineKeyboardMarkup:
+def renew_kb(service_id: int, *, can_change_plan: bool = False) -> InlineKeyboardMarkup:
     return (
         Kb()
         .row(green(texts.BTN_RENEW_PAY, R(action="rpay", id=service_id)))
+        .row(blue(texts.BTN_RENEW_CHANGE_PLAN, R(action="rplans", id=service_id)) if can_change_plan else None)
         .row(blue(common.BTN_DISCOUNT, R(action="rdisc", id=service_id)))
         .back(ServiceCB(kind="reseller", id=service_id, action="view"))
         .markup()
     )
 
 
+def renew_plans_kb(service_id: int, plans: Sequence[tuple[int, str]], selected_id: int) -> InlineKeyboardMarkup:
+    kb = Kb()
+    for pid, label in plans:
+        prefix = "✅ " if pid == selected_id else ""
+        style = green if pid == selected_id else blue
+        kb.row(style(f"{prefix}{label}", R(action="rsetp", id=pid)))
+    return kb.back(ServiceCB(kind="reseller", id=service_id, action="renew")).markup()
+
+
 def renew_discount_kb(service_id: int) -> InlineKeyboardMarkup:
     return cancel_kb(ServiceCB(kind="reseller", id=service_id, action="renew"))
 
 
-def renewed_kb(service_id: int) -> InlineKeyboardMarkup:
+def renewed_kb(service_id: int, url: str | None = None) -> InlineKeyboardMarkup:
     return (
         Kb()
+        .row(_login_button(url))
         .row(blue(texts.BTN_VIEW_ACCOUNT, ServiceCB(kind="reseller", id=service_id, action="view")))
         .back(R(action="accts"))
         .markup()
