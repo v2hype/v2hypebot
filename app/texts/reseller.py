@@ -424,8 +424,7 @@ NOTIFY_RENEWED = (
     "👤 نام کاربری: <code>{username}</code>\n"
     "📅 انقضای جدید: {expires}\n"
     "💰 مبلغ: {amount}\n"
-    "🧾 کد پیگیری: <code>{code}</code>\n\n"
-    "ℹ️ در صورت نیاز، اکانت را روی پنل هم تمدید یا فعال کنید."
+    "🧾 کد پیگیری: <code>{code}</code>\n"
 )
 
 # Why automatic delivery did not happen (shown to admins).

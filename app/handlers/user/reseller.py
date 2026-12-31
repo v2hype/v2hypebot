@@ -1193,10 +1193,22 @@ def _renew_problem(service: Service, product: Product | None) -> str | None:
     return None
 
 
-async def account_view(app: App, session: AsyncSession, service: Service, account: ResellerAccount | None) -> tuple[str, str | None, bool]:
+async def account_view(
+    app: App,
+    session: AsyncSession,
+    service: Service,
+    account: ResellerAccount | None,
+    *,
+    live_data_limit_bytes: int | None = None,
+    live_users_limit: int | None = None,
+) -> tuple[str, str | None, bool]:
     """(text, login url, renewable) of the user's account screen."""
     product = await session.get(Product, service.product_id) if service.product_id else None
     traffic, users, _ = product_specs(product)
+    if live_data_limit_bytes is not None and live_data_limit_bytes > 0:
+        traffic = round(live_data_limit_bytes / GIB)
+    if live_users_limit is not None and live_users_limit > 0:
+        users = int(live_users_limit)
     lines: list[str] = []
     url = None
     delivered = account is not None and account.delivered_at is not None
@@ -1241,8 +1253,22 @@ async def reseller_view(
         return
     await state.set_state(None)
     _, account = await load_order(session, service.id)
-    text, url, renewable = await account_view(app, session, service, account)
-    usage = await _usage_panel(session, service, account) is not None
+    panel = await _usage_panel(session, service, account)
+    live_limit: int | None = None
+    live_users: int | None = None
+    if panel is not None and account is not None and account.username:
+        username = account.username
+        await session.commit()
+        try:
+            u = await asyncio.wait_for(panel_base.get_client(panel, app).admin_usage(username), timeout=6)
+            live_limit = u.data_limit_bytes
+            live_users = u.users_limit
+        except Exception:
+            pass
+    text, url, renewable = await account_view(
+        app, session, service, account, live_data_limit_bytes=live_limit, live_users_limit=live_users
+    )
+    usage = panel is not None
     await render(call, app, text, kb.account_kb(service.id, url, renewable, usage))
 
 
