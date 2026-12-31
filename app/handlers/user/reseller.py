@@ -1188,12 +1188,8 @@ def _renew_problem(service: Service, product: Product | None) -> str | None:
         return "suspended"
     if service.status not in (ServiceStatus.ACTIVE, ServiceStatus.EXPIRED):
         return "closed"
-    if service.expires_at is None:
-        return "unlimited"
     if product is None or product.kind != KIND.value:
         return "no_product"
-    if product.days <= 0:
-        return "unlimited"
     return None
 
 
@@ -1342,12 +1338,12 @@ async def reseller_usage(
 async def _compatible_renew_plans(
     session: AsyncSession, service: Service, account: ResellerAccount | None
 ) -> list[Product]:
-    """All active reseller products compatible with this account's panel (or manual plans)."""
+    """All active reseller products compatible with this account's panel (time-based AND traffic-based)."""
     panel_id = account.panel_id if account is not None else None
     rows = (
         await session.execute(
             select(Product)
-            .where(Product.kind == KIND.value, Product.is_active.is_(True), Product.days > 0)
+            .where(Product.kind == KIND.value, Product.is_active.is_(True))
             .order_by(Product.sort_order, Product.price, Product.id)
         )
     ).scalars().all()
@@ -1370,7 +1366,7 @@ async def _resolve_renew_plan(
             if p.id == chosen_id:
                 return p, plans
     cur = await session.get(Product, service.product_id) if service.product_id else None
-    if cur is not None and cur.kind == KIND.value and cur.days > 0:
+    if cur is not None and cur.kind == KIND.value:
         return cur, plans
     if plans:
         return plans[0], plans
@@ -1436,6 +1432,11 @@ async def _show_renew(
         if quote.discount_amount
         else ""
     )
+    new_exp_label = (
+        jdate(base + timedelta(days=product.days), app.config.tz)
+        if product.days > 0
+        else fmt_expiry(app, service.expires_at)
+    )
     text = texts.RENEW.format(
         title=esc(service.title),
         plan=esc(product.title),
@@ -1443,8 +1444,8 @@ async def _show_renew(
         traffic=fmt_traffic(traffic),
         users=fmt_users(users),
         current=fmt_expiry(app, service.expires_at),
-        days=num(product.days),
-        new=jdate(base + timedelta(days=product.days), app.config.tz),
+        days=fmt_days(product.days),
+        new=new_exp_label,
         price=money(product.price),
         discount_line=discount_line,
         final=money(quote.final_price),
@@ -1638,8 +1639,9 @@ async def _renew_pay(
         return
 
     now = utcnow()
-    base = max(now, service.expires_at) if service.expires_at else now
-    service.expires_at = base + timedelta(days=product.days)
+    if product.days > 0:
+        base = max(now, service.expires_at) if service.expires_at else now
+        service.expires_at = base + timedelta(days=product.days)
     service.status = ServiceStatus.ACTIVE.value
     service.product_id = product.id
     service.title = product.title
@@ -1659,6 +1661,8 @@ async def _renew_pay(
 
     if result.referrer_id:
         await safe_send(bot, result.referrer_id, texts.REFERRAL_REWARD.format(amount=money(result.referral_amount)))
+    exp_str = fmt_expiry(app, expires_at)
+    days_str = fmt_days(days)
     text = texts.RENEWED.format(
         title=esc(title),
         url=esc((account.panel_url if account else None) or texts.NO_VALUE),
@@ -1666,8 +1670,8 @@ async def _renew_pay(
         password=esc(password or texts.NO_VALUE),
         traffic=fmt_traffic(traffic),
         users=fmt_users(users),
-        days=num(days),
-        expires=jdate(expires_at, app.config.tz),
+        days=days_str,
+        expires=exp_str,
         sync_status=texts.RENEW_SYNC_OK if sync_ok else texts.RENEW_SYNC_MANUAL,
         amount=money(quote.final_price),
         code=esc(code_str),
@@ -1680,7 +1684,7 @@ async def _renew_pay(
             user=await describe_user(session, user.id),
             title=esc(title),
             username=esc(username or texts.NO_VALUE),
-            expires=jdate(expires_at, app.config.tz),
+            expires=exp_str,
             amount=money(quote.final_price),
             code=esc(code_str),
         )
